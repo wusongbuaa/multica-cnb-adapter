@@ -1,0 +1,223 @@
+// Command multica-cnb-adapter makes CNB repositories show up in Multica as
+// if they were hosted on a self-managed GitLab: pull request cards, issue
+// links, checks and merge-driven issue status.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/wusongbuaa/multica-cnb-adapter/internal/cnb"
+	"github.com/wusongbuaa/multica-cnb-adapter/internal/config"
+	"github.com/wusongbuaa/multica-cnb-adapter/internal/multica"
+	"github.com/wusongbuaa/multica-cnb-adapter/internal/poller"
+	"github.com/wusongbuaa/multica-cnb-adapter/internal/server"
+	"github.com/wusongbuaa/multica-cnb-adapter/internal/version"
+)
+
+const usage = `multica-cnb-adapter connects CNB repositories to Multica as a self-hosted GitLab.
+
+Usage:
+  multica-cnb-adapter serve [--env-file FILE]   run the adapter
+  multica-cnb-adapter check [--env-file FILE]   validate configuration, CNB access and the Multica webhook
+  multica-cnb-adapter healthcheck               exit 0 if the local adapter answers /healthz
+  multica-cnb-adapter version                   print the version
+
+Configuration is read from ADAPTER_* environment variables; --env-file loads
+KEY=VALUE lines underneath them. See https://github.com/wusongbuaa/multica-cnb-adapter
+`
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	cmd, rest := args[0], args[1:]
+	switch cmd {
+	case "serve":
+		return serve(rest, stderr)
+	case "check":
+		return check(rest, stdout, stderr)
+	case "healthcheck":
+		return healthcheck(stderr)
+	case "version", "--version", "-v":
+		fmt.Fprintln(stdout, version.Version)
+		return 0
+	case "help", "--help", "-h":
+		fmt.Fprint(stdout, usage)
+		return 0
+	default:
+		fmt.Fprintf(stderr, "unknown command %q\n\n%s", cmd, usage)
+		return 2
+	}
+}
+
+func loadConfig(name string, args []string, stderr io.Writer) (config.Config, bool) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	envFile := fs.String("env-file", "", "load ADAPTER_* variables from this KEY=VALUE file")
+	if err := fs.Parse(args); err != nil {
+		return config.Config{}, false
+	}
+	cfg, err := config.Load(*envFile)
+	if err != nil {
+		fmt.Fprintf(stderr, "configuration error:\n%v\n", err)
+		return cfg, false
+	}
+	return cfg, true
+}
+
+func newLogger(cfg config.Config, w io.Writer) *slog.Logger {
+	opts := &slog.HandlerOptions{Level: cfg.LogLevel}
+	if cfg.LogFormat == "json" {
+		return slog.New(slog.NewJSONHandler(w, opts))
+	}
+	return slog.New(slog.NewTextHandler(w, opts))
+}
+
+func serve(args []string, stderr io.Writer) int {
+	cfg, ok := loadConfig("serve", args, stderr)
+	if !ok {
+		return 2
+	}
+	log := newLogger(cfg, stderr)
+
+	p := &poller.Poller{
+		CNB:         cnb.NewClient(cfg.CNBAPIURL, cfg.CNBToken),
+		Sender:      multica.NewClient(cfg.MulticaWebhookURL, cfg.MulticaWebhookSecret),
+		Log:         log,
+		Repos:       cfg.Repos,
+		PageSize:    cfg.PageSize,
+		ChecksWatch: cfg.ChecksWatch,
+		StatePath:   filepath.Join(cfg.StateDir, poller.StateFileName),
+	}
+	if err := p.Init(); err != nil {
+		log.Error("cannot load state; move the file aside to start fresh (the first cycle is then silent)", "err", err)
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           (&server.Server{Config: cfg, Poller: p, Log: log}).Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		log.Error("cannot listen", "addr", cfg.ListenAddr, "err", err)
+		return 1
+	}
+	log.Info("multica-cnb-adapter started", "version", version.Version, "listen", ln.Addr().String(),
+		"repos", cfg.Repos, "poll_interval", cfg.PollInterval.String(), "checks_watch", cfg.ChecksWatch.String(),
+		"state", p.StatePath)
+
+	go p.Run(ctx, cfg.PollInterval)
+	errc := make(chan error, 1)
+	go func() { errc <- srv.Serve(ln) }()
+
+	select {
+	case <-ctx.Done():
+	case err := <-errc:
+		if !errors.Is(err, http.ErrServerClosed) {
+			log.Error("http server stopped", "err", err)
+			return 1
+		}
+	}
+	log.Info("shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
+	return 0
+}
+
+// check validates configuration and both outbound credentials without
+// changing anything: it lists one page of PRs per repository and sends
+// Multica an event type it acknowledges and ignores.
+func check(args []string, stdout, stderr io.Writer) int {
+	cfg, ok := loadConfig("check", args, stderr)
+	if !ok {
+		return 2
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	failed := false
+
+	client := cnb.NewClient(cfg.CNBAPIURL, cfg.CNBToken)
+	for _, repo := range cfg.Repos {
+		items, err := client.ListPulls(ctx, repo, 1)
+		if err != nil {
+			failed = true
+			fmt.Fprintf(stdout, "✗ CNB %s: %v\n", repo, err)
+			continue
+		}
+		fmt.Fprintf(stdout, "✓ CNB %s: readable (%d PR on the first page)\n", repo, len(items))
+	}
+
+	err := multica.NewClient(cfg.MulticaWebhookURL, cfg.MulticaWebhookSecret).
+		Send(ctx, "System Hook", map[string]string{"object_kind": "multica_cnb_adapter_check"})
+	var rejected *multica.RejectedError
+	switch {
+	case err == nil:
+		fmt.Fprintln(stdout, "✓ Multica webhook: URL and secret accepted")
+	case errors.As(err, &rejected) && rejected.Status == http.StatusUnauthorized:
+		failed = true
+		fmt.Fprintln(stdout, "✗ Multica webhook: secret rejected (HTTP 401); copy ADAPTER_MULTICA_WEBHOOK_SECRET again")
+	case errors.As(err, &rejected) && rejected.Status == http.StatusNotFound:
+		failed = true
+		fmt.Fprintln(stdout, "✗ Multica webhook: unknown connection (HTTP 404); check the URL and that the VCS integration is enabled")
+	default:
+		failed = true
+		fmt.Fprintf(stdout, "✗ Multica webhook: %v\n", err)
+	}
+
+	if failed {
+		return 1
+	}
+	return 0
+}
+
+// healthcheck probes the local /healthz, for container health checks. It only
+// reads ADAPTER_LISTEN_ADDR so it works without the full configuration.
+func healthcheck(stderr io.Writer) int {
+	addr := os.Getenv("ADAPTER_LISTEN_ADDR")
+	if addr == "" {
+		addr = config.DefaultListenAddr
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get("http://" + net.JoinHostPort(host, port) + "/healthz")
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintln(stderr, "healthz:", resp.Status)
+		return 1
+	}
+	return 0
+}

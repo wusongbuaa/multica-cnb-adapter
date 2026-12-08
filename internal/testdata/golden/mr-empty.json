@@ -1,0 +1,48 @@
+{
+  "object_kind": "merge_request",
+  "event_type": "merge_request",
+  "user": {
+    "id": 1,
+    "name": "",
+    "username": "",
+    "avatar_url": null
+  },
+  "project": {
+    "id": 0,
+    "name": "",
+    "path_with_namespace": "",
+    "web_url": "",
+    "default_branch": ""
+  },
+  "object_attributes": {
+    "id": 0,
+    "iid": 0,
+    "title": "",
+    "description": "",
+    "state": "opened",
+    "action": "open",
+    "draft": false,
+    "source_branch": "",
+    "target_branch": "",
+    "source_project_id": 0,
+    "target_project_id": 0,
+    "url": "/-/pulls/0",
+    "created_at": "",
+    "updated_at": "",
+    "last_commit": {
+      "id": "",
+      "message": "",
+      "timestamp": ""
+    },
+    "merge_commit_sha": null,
+    "merged_at": null,
+    "author_id": 1,
+    "merge_status": "can_be_merged",
+    "detailed_merge_status": "mergeable",
+    "labels": []
+  },
+  "labels": [],
+  "changes": {},
+  "reviewers": [],
+  "assignees": []
+}

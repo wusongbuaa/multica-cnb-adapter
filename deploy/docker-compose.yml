@@ -1,0 +1,17 @@
+# docker compose -f deploy/docker-compose.yml up -d
+#
+# Put the configuration in deploy/adapter.env (copy .env.example). Publish the
+# port only where Multica can reach it; the adapter has no business being on
+# the public internet.
+services:
+  multica-cnb-adapter:
+    image: ghcr.io/wusongbuaa/multica-cnb-adapter:latest
+    restart: unless-stopped
+    env_file: adapter.env
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - adapter-data:/data
+
+volumes:
+  adapter-data:

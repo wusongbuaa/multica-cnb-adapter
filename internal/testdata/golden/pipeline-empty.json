@@ -1,0 +1,51 @@
+{
+  "object_kind": "pipeline",
+  "object_attributes": {
+    "id": 0,
+    "iid": 0,
+    "ref": "",
+    "sha": "",
+    "status": "failed",
+    "source": "merge_request_event",
+    "detailed_status": "",
+    "stages": [],
+    "created_at": "",
+    "finished_at": "",
+    "duration": 0,
+    "url": "/-/pulls/0",
+    "variables": []
+  },
+  "merge_request": {
+    "iid": 0,
+    "id": 0,
+    "title": "",
+    "source_branch": "",
+    "target_branch": "",
+    "state": "opened",
+    "url": "/-/pulls/0"
+  },
+  "user": {
+    "id": 1,
+    "name": "",
+    "username": "",
+    "avatar_url": null
+  },
+  "project": {
+    "id": 0,
+    "name": "",
+    "path_with_namespace": "",
+    "web_url": ""
+  },
+  "commit": {
+    "id": "",
+    "message": "",
+    "title": "",
+    "timestamp": "",
+    "url": "/-/commit/",
+    "author": {
+      "name": "",
+      "email": ""
+    }
+  },
+  "builds": []
+}

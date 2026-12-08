@@ -1,0 +1,21 @@
+{
+  "name": "multica-cnb-adapter",
+  "version": "0.0.0",
+  "description": "Connect CNB repositories to Multica as a self-hosted GitLab",
+  "license": "MIT",
+  "homepage": "https://github.com/wusongbuaa/multica-cnb-adapter#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wusongbuaa/multica-cnb-adapter.git"
+  },
+  "bugs": "https://github.com/wusongbuaa/multica-cnb-adapter/issues",
+  "keywords": ["multica", "cnb", "gitlab", "webhook", "adapter"],
+  "bin": {
+    "multica-cnb-adapter": "bin/multica-cnb-adapter.js"
+  },
+  "files": ["bin/"],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {}
+}

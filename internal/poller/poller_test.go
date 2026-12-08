@@ -1,0 +1,458 @@
+package poller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/wusongbuaa/multica-cnb-adapter/internal/cnb"
+	"github.com/wusongbuaa/multica-cnb-adapter/internal/gitlab"
+	"github.com/wusongbuaa/multica-cnb-adapter/internal/multica"
+)
+
+const repo = "example-org/platform/demo-repo"
+
+// ---- fakes -----------------------------------------------------------------
+
+type fakeCNB struct {
+	pulls   map[string][]json.RawMessage
+	details map[int64]cnb.Pull
+	checks  cnb.CommitStatuses
+	bodies  map[int64]string
+	errs    map[string]error
+	calls   []string
+}
+
+func newFakeCNB() *fakeCNB {
+	return &fakeCNB{
+		pulls:   map[string][]json.RawMessage{},
+		details: map[int64]cnb.Pull{},
+		checks:  cnb.CommitStatuses{State: "success"},
+		bodies:  map[int64]string{},
+		errs:    map[string]error{},
+	}
+}
+
+func (f *fakeCNB) setPulls(r string, prs ...cnb.Pull) {
+	f.pulls[r] = nil
+	for _, p := range prs {
+		raw, _ := json.Marshal(rawPull(p))
+		f.pulls[r] = append(f.pulls[r], raw)
+	}
+}
+
+func (f *fakeCNB) called(prefix string) bool {
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *fakeCNB) ListPulls(_ context.Context, r string, _ int) ([]json.RawMessage, error) {
+	f.calls = append(f.calls, "list:"+r)
+	if err := f.errs["list:"+r]; err != nil {
+		return nil, err
+	}
+	return f.pulls[r], nil
+}
+
+func (f *fakeCNB) GetPull(_ context.Context, _ string, n int64) (cnb.Pull, error) {
+	key := "get:" + itoa(n)
+	f.calls = append(f.calls, key)
+	if err := f.errs[key]; err != nil {
+		return cnb.Pull{}, err
+	}
+	if p, ok := f.details[n]; ok {
+		return p, nil
+	}
+	return cnb.Pull{Body: f.bodies[n]}, nil
+}
+
+func (f *fakeCNB) CommitStatuses(_ context.Context, _ string, n int64) (cnb.CommitStatuses, error) {
+	key := "checks:" + itoa(n)
+	f.calls = append(f.calls, key)
+	if err := f.errs[key]; err != nil {
+		return cnb.CommitStatuses{}, err
+	}
+	return f.checks, nil
+}
+
+func (f *fakeCNB) User(_ context.Context, name string) (cnb.User, error) {
+	f.calls = append(f.calls, "user:"+name)
+	return cnb.User{Username: name}, nil
+}
+
+type sent struct {
+	event   string
+	payload any
+}
+
+type fakeSender struct {
+	sent []sent
+	err  error
+}
+
+func (s *fakeSender) Send(_ context.Context, event string, payload any) error {
+	if s.err != nil {
+		return s.err
+	}
+	s.sent = append(s.sent, sent{event, payload})
+	return nil
+}
+
+func (s *fakeSender) events() []string {
+	out := []string{}
+	for _, e := range s.sent {
+		out = append(out, e.event)
+	}
+	return out
+}
+
+func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+func jsonInt(n int64) string { return strconv.FormatInt(n, 10) }
+
+// rawPull renders a cnb.Pull back into CNB's wire shape.
+func rawPull(p cnb.Pull) map[string]any {
+	repoBlock := func(r *cnb.Repo) any {
+		if r == nil {
+			return nil
+		}
+		return map[string]any{"id": jsonInt(r.ID.Value), "name": r.Name, "path": r.Path, "web_url": r.WebURL}
+	}
+	ref := func(r cnb.Ref) map[string]any {
+		return map[string]any{"ref": r.Ref, "sha": r.SHA, "repo": repoBlock(r.Repo)}
+	}
+	m := map[string]any{
+		"number": jsonInt(p.Number.Value), "state": p.State, "mergeable_state": p.MergeableState,
+		"title": p.Title, "body": p.Body, "head": ref(p.Head), "base": ref(p.Base), "repo": repoBlock(p.Repo),
+		"created_at": p.CreatedAt, "updated_at": p.UpdatedAt, "is_wip": p.IsWIP, "is_merged": p.IsMerged,
+	}
+	if p.Author != nil {
+		m["author"] = map[string]any{"username": p.Author.Username, "nickname": p.Author.Nickname}
+	}
+	return m
+}
+
+// ---- fixtures --------------------------------------------------------------
+
+func mergedPull(t *testing.T) cnb.Pull {
+	t.Helper()
+	raw, err := os.ReadFile("../testdata/cnb/pull-550-from-list.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p cnb.Pull
+	if err := json.Unmarshal(raw, &p); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func openPull(t *testing.T) cnb.Pull {
+	p := mergedPull(t)
+	p.State, p.IsMerged, p.MergeableState = "open", false, "mergeable"
+	return p
+}
+
+const hour = time.Hour
+
+type harness struct {
+	t      *testing.T
+	cnb    *fakeCNB
+	sender *fakeSender
+	p      *Poller
+	now    time.Time
+}
+
+func newHarness(t *testing.T, watch time.Duration) *harness {
+	h := &harness{t: t, cnb: newFakeCNB(), sender: &fakeSender{}, now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	h.p = &Poller{
+		CNB: h.cnb, Sender: h.sender, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Repos: []string{repo}, PageSize: 50, ChecksWatch: watch,
+		StatePath: filepath.Join(t.TempDir(), StateFileName),
+		Now:       func() time.Time { return h.now },
+	}
+	if err := h.p.Init(); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func (h *harness) cycle(opts ...Options) Stats {
+	h.cnb.calls = nil
+	h.sender.sent = nil
+	var o Options
+	if len(opts) > 0 {
+		o = opts[0]
+	}
+	return h.p.RunOnce(context.Background(), o)
+}
+
+func (h *harness) entry() Entry { return h.p.state.PRs[repo+"#550"] }
+
+// ---- tests -----------------------------------------------------------------
+
+func TestColdStartRecordsAndDeliversNothing(t *testing.T) {
+	h := newHarness(t, 0)
+	h.cnb.setPulls(repo, openPull(t))
+	st := h.cycle()
+	if !st.Cold || len(h.sender.sent) != 0 {
+		t.Fatalf("cold=%v sent=%v", st.Cold, h.sender.events())
+	}
+	if e := h.entry(); e.Sig == nil || e.Checks != "success" {
+		t.Fatalf("entry not recorded: %+v", e)
+	}
+	if _, err := os.Stat(h.p.StatePath); err != nil {
+		t.Fatalf("state not saved: %v", err)
+	}
+	if st := h.cycle(); st.Cold || len(h.sender.sent) != 0 {
+		t.Fatalf("an unchanged warm cycle must send nothing: %v", h.sender.events())
+	}
+}
+
+func TestAChangeDeliversTheMergeRequestWithItsBodyThenThePipeline(t *testing.T) {
+	h := newHarness(t, 0)
+	pr := openPull(t)
+	h.cnb.setPulls(repo, pr)
+	h.cycle()
+
+	pr.Title = "DEMO-1: renamed"
+	pr.UpdatedAt = "2026-12-01T00:00:00Z"
+	h.cnb.setPulls(repo, pr)
+	h.cnb.bodies[550] = "Closes DEMO-2"
+	st := h.cycle()
+
+	if got := strings.Join(h.sender.events(), ","); got != "Merge Request Hook" || st.MREvents != 1 {
+		t.Fatalf("events = %s", got)
+	}
+	mr := h.sender.sent[0].payload.(gitlab.MergeRequestEvent)
+	if mr.ObjectAttributes.Description != "Closes DEMO-2" || mr.ObjectAttributes.Title != "DEMO-1: renamed" {
+		t.Fatalf("payload: %+v", mr.ObjectAttributes)
+	}
+	if st := h.cycle(); st.MREvents != 0 || len(h.sender.sent) != 0 {
+		t.Fatal("repeating the same PR must not deliver again")
+	}
+}
+
+func TestEachSignatureFieldTriggersAnEvent(t *testing.T) {
+	mutations := map[string]func(*cnb.Pull){
+		"updated_at": func(p *cnb.Pull) { p.UpdatedAt = "2030-01-01T00:00:00Z" },
+		"state":      func(p *cnb.Pull) { p.State = "closed" },
+		"is_merged":  func(p *cnb.Pull) { p.IsMerged = true },
+		"is_wip":     func(p *cnb.Pull) { p.IsWIP = true },
+		"title":      func(p *cnb.Pull) { p.Title = "x" },
+		"head.sha":   func(p *cnb.Pull) { p.Head.SHA = strings.Repeat("f", 40) },
+	}
+	for name, mutate := range mutations {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, 0)
+			pr := openPull(t)
+			h.cnb.setPulls(repo, pr)
+			h.cycle()
+			mutate(&pr)
+			h.cnb.setPulls(repo, pr)
+			if st := h.cycle(); st.MREvents != 1 {
+				t.Fatalf("mr_events = %d", st.MREvents)
+			}
+		})
+	}
+}
+
+func TestARejectedDeliveryIsRetriedNextCycle(t *testing.T) {
+	h := newHarness(t, 0)
+	pr := openPull(t)
+	h.cnb.setPulls(repo, pr)
+	h.cycle()
+	pr.UpdatedAt = "2030-01-01T00:00:00Z"
+	h.cnb.setPulls(repo, pr)
+
+	h.sender.err = &multica.RejectedError{Status: 401}
+	if st := h.cycle(); st.MREvents != 0 || len(st.Errors) == 0 || !strings.Contains(st.Errors[0], "HTTP 401") {
+		t.Fatalf("stats: %+v", st)
+	}
+	h.sender.err = nil
+	if st := h.cycle(); st.MREvents != 1 {
+		t.Fatalf("not retried: %+v", st)
+	}
+}
+
+func TestABodyLookupFailureHoldsTheEvent(t *testing.T) {
+	h := newHarness(t, 0)
+	pr := openPull(t)
+	h.cnb.setPulls(repo, pr)
+	h.cycle()
+	pr.UpdatedAt = "2030-01-01T00:00:00Z"
+	h.cnb.setPulls(repo, pr)
+
+	h.cnb.errs["get:550"] = errors.New("HTTP 502")
+	if st := h.cycle(); st.MREvents != 0 || len(h.sender.sent) != 0 && h.sender.sent[0].event == gitlab.MergeRequestHook {
+		t.Fatalf("an event without its body must not be sent: %v", h.sender.events())
+	}
+	delete(h.cnb.errs, "get:550")
+	if st := h.cycle(); st.MREvents != 1 {
+		t.Fatal("held event not retried")
+	}
+}
+
+func TestANewHeadWithTheSameCheckStateStillGetsAPipeline(t *testing.T) {
+	h := newHarness(t, 0)
+	pr := openPull(t)
+	h.cnb.setPulls(repo, pr)
+	h.cycle()
+
+	pr.Head.SHA = strings.Repeat("a", 40)
+	pr.UpdatedAt = "2030-01-01T00:00:00Z"
+	h.cnb.setPulls(repo, pr)
+	st := h.cycle()
+	if st.PipelineEvents != 1 {
+		t.Fatalf("pipeline_events = %d", st.PipelineEvents)
+	}
+	if h.entry().ChecksSHA != pr.Head.SHA {
+		t.Fatalf("checks_sha = %s", h.entry().ChecksSHA)
+	}
+}
+
+// Open with checks pending at t=0, merged while still pending at t=1h.
+func mergedMidBuild(t *testing.T, watch time.Duration) *harness {
+	h := newHarness(t, watch)
+	h.cnb.checks = cnb.CommitStatuses{State: "pending"}
+	h.cnb.setPulls(repo, openPull(t))
+	h.cycle()
+	h.now = h.now.Add(hour)
+	h.cnb.setPulls(repo, mergedPull(t))
+	h.cycle()
+	return h
+}
+
+func TestChecksOfAPRMergedMidBuildAreFollowedToTheEnd(t *testing.T) {
+	h := mergedMidBuild(t, 6*hour)
+	h.now = h.now.Add(hour)
+	h.cnb.checks = cnb.CommitStatuses{State: "success"}
+	st := h.cycle()
+	if st.PipelineEvents != 1 {
+		t.Fatalf("pipeline_events = %d", st.PipelineEvents)
+	}
+	if e := h.entry(); e.Checks != "success" || e.ChecksSince != nil {
+		t.Fatalf("entry: %+v", e)
+	}
+	h.cycle()
+	if h.cnb.called("checks:") {
+		t.Fatal("finished checks of a merged PR must not be read again")
+	}
+}
+
+func TestAZeroWatchStopsAtTheMerge(t *testing.T) {
+	h := mergedMidBuild(t, 0)
+	h.cnb.checks = cnb.CommitStatuses{State: "success"}
+	h.cycle()
+	if h.cnb.called("checks:") || len(h.sender.sent) != 0 {
+		t.Fatal("watch disabled: no further reads")
+	}
+}
+
+func TestTheWatchEndsWhenItsTimeoutRunsOut(t *testing.T) {
+	h := mergedMidBuild(t, 2*hour) // clock started at t=0
+	h.now = time.Date(2026, 1, 1, 2, 0, 0, 0, time.UTC).Add(-time.Second)
+	h.cycle()
+	if !h.cnb.called("checks:") {
+		t.Fatal("still within the watch: checks should be read")
+	}
+	h.now = time.Date(2026, 1, 1, 2, 0, 0, 0, time.UTC)
+	h.cnb.checks = cnb.CommitStatuses{State: "success"}
+	h.cycle()
+	if h.cnb.called("checks:") || len(h.sender.sent) != 0 {
+		t.Fatal("watch expired: no further reads")
+	}
+}
+
+func TestAWatchedPROffTheListPageIsReadThroughGetPull(t *testing.T) {
+	h := mergedMidBuild(t, 6*hour)
+	h.cnb.setPulls(repo) // pushed off the page
+	h.cnb.details[550] = mergedPull(t)
+	h.cnb.checks = cnb.CommitStatuses{State: "failure"}
+	st := h.cycle()
+	if st.Watched != 1 || st.PipelineEvents != 1 {
+		t.Fatalf("stats: %+v", st)
+	}
+	ev := h.sender.sent[0].payload.(gitlab.PipelineEvent)
+	if ev.ObjectAttributes.Status != "failed" || ev.Project.PathWithNamespace != repo {
+		t.Fatalf("payload: %+v", ev.ObjectAttributes)
+	}
+}
+
+func TestRateLimitingStopsTheCycleAndKeepsStateForTheRetry(t *testing.T) {
+	h := newHarness(t, 0)
+	h.p.Repos = []string{repo, "other/repo"}
+	pr := openPull(t)
+	h.cnb.setPulls(repo, pr)
+	h.cnb.setPulls("other/repo")
+	h.cycle()
+
+	pr.UpdatedAt = "2030-01-01T00:00:00Z"
+	h.cnb.setPulls(repo, pr)
+	h.cnb.errs["get:550"] = &cnb.StatusError{Code: 429, Path: "/x"}
+	st := h.cycle()
+	if !st.RateLimited || h.cnb.called("list:other/repo") || h.cnb.called("checks:") {
+		t.Fatalf("cycle should stop at the 429: %+v calls=%v", st, h.cnb.calls)
+	}
+	delete(h.cnb.errs, "get:550")
+	if st := h.cycle(); st.MREvents != 1 || st.RateLimited {
+		t.Fatalf("retry: %+v", st)
+	}
+}
+
+func TestADryRunCountsWithoutSendingOrSaving(t *testing.T) {
+	h := newHarness(t, 0)
+	h.cnb.setPulls(repo, openPull(t))
+	st := h.cycle(Options{Force: true, DryRun: true})
+	if st.WouldMREvents != 1 || st.WouldPipeEvents != 1 || len(h.sender.sent) != 0 {
+		t.Fatalf("stats: %+v", st)
+	}
+	if len(h.p.state.PRs) != 0 {
+		t.Fatal("dry run changed the state")
+	}
+	if _, err := os.Stat(h.p.StatePath); !os.IsNotExist(err) {
+		t.Fatal("dry run saved the state")
+	}
+}
+
+func TestForceOnAnEmptyStateBackfills(t *testing.T) {
+	h := newHarness(t, 0)
+	h.cnb.setPulls(repo, openPull(t))
+	st := h.cycle(Options{Force: true})
+	if st.Cold || st.MREvents != 1 || st.PipelineEvents != 1 {
+		t.Fatalf("stats: %+v", st)
+	}
+}
+
+func TestAnUndecodablePRDoesNotStopTheCycle(t *testing.T) {
+	h := newHarness(t, 0)
+	h.cnb.setPulls(repo, openPull(t))
+	h.cnb.pulls[repo] = append([]json.RawMessage{json.RawMessage(`"not an object"`)}, h.cnb.pulls[repo]...)
+	st := h.cycle()
+	if st.PRs != 1 || len(st.Errors) != 1 {
+		t.Fatalf("stats: %+v", st)
+	}
+}
+
+func TestAnUnreadableStateFileIsAnError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), StateFileName)
+	if err := os.WriteFile(path, []byte("{broken"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p := &Poller{StatePath: path}
+	if err := p.Init(); err == nil {
+		t.Fatal("expected an error")
+	}
+}

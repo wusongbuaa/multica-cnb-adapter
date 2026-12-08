@@ -1,0 +1,108 @@
+[
+  {
+    "number": "550",
+    "state": "closed",
+    "mergeable_state": "merged",
+    "title": "DEMO-532: add host-managed saving to the editor (DEMO-547)",
+    "body": "",
+    "author": {
+      "username": "alice",
+      "nickname": "Alice",
+      "email": "alice@example.com",
+      "is_npc": false
+    },
+    "assignees": [],
+    "comment_count": 0,
+    "review_count": 0,
+    "labels": [],
+    "created_at": "2026-10-17T16:00:53Z",
+    "updated_at": "2026-10-17T16:46:33Z",
+    "blocked_on": "unblocked",
+    "base": {
+      "ref": "refs/heads/release/staging",
+      "sha": "f767dbceb53d070ee9f2cc54f870c7b4d4f1181b",
+      "repo": {
+        "id": "1000000000983950445",
+        "name": "demo-repo",
+        "path": "example-org/platform/demo-repo",
+        "web_url": "https://cnb.cool/example-org/platform/demo-repo"
+      }
+    },
+    "head": {
+      "ref": "refs/heads/task/demo-547-editor-save",
+      "sha": "d8a23a1ba3070f84da403cfe970bf54fde9e2be9",
+      "repo": {
+        "id": "1000000000983950445",
+        "name": "demo-repo",
+        "path": "example-org/platform/demo-repo",
+        "web_url": "https://cnb.cool/example-org/platform/demo-repo"
+      }
+    },
+    "repo": {
+      "id": "1000000000983950445",
+      "name": "demo-repo",
+      "path": "example-org/platform/demo-repo",
+      "web_url": "https://cnb.cool/example-org/platform/demo-repo"
+    },
+    "merged_by": {
+      "username": "alice",
+      "nickname": "Alice",
+      "email": "alice@example.com",
+      "is_npc": false
+    },
+    "last_acted_at": "2026-10-17T16:46:33Z",
+    "is_wip": false,
+    "is_merged": true,
+    "is_force_merged": false
+  },
+  {
+    "number": "548",
+    "state": "closed",
+    "mergeable_state": "mergeable",
+    "title": "feat(chat): DEMO-545 submit and send messages from the workbench",
+    "body": "",
+    "author": {
+      "username": "alice",
+      "nickname": "Alice",
+      "email": "alice@example.com",
+      "is_npc": false
+    },
+    "assignees": [],
+    "comment_count": 1,
+    "review_count": 0,
+    "labels": [],
+    "created_at": "2026-10-17T06:18:40Z",
+    "updated_at": "2026-10-17T14:47:41Z",
+    "blocked_on": "push_closed",
+    "base": {
+      "ref": "refs/heads/release/staging",
+      "sha": "67dcaf67223d2a9437177adac9cf2b3197740554",
+      "repo": {
+        "id": "1000000000983950445",
+        "name": "demo-repo",
+        "path": "example-org/platform/demo-repo",
+        "web_url": "https://cnb.cool/example-org/platform/demo-repo"
+      }
+    },
+    "head": {
+      "ref": "refs/heads/agent/demo/c11a7d06e30e",
+      "sha": "814174981880648827346b29ac599ad7ead92408",
+      "repo": {
+        "id": "1000000000983950445",
+        "name": "demo-repo",
+        "path": "example-org/platform/demo-repo",
+        "web_url": "https://cnb.cool/example-org/platform/demo-repo"
+      }
+    },
+    "repo": {
+      "id": "1000000000983950445",
+      "name": "demo-repo",
+      "path": "example-org/platform/demo-repo",
+      "web_url": "https://cnb.cool/example-org/platform/demo-repo"
+    },
+    "last_acted_at": "2026-10-17T14:47:41Z",
+    "is_wip": false,
+    "is_merged": false,
+    "is_force_merged": false
+  }
+]

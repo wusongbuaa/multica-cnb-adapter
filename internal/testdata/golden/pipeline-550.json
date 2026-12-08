@@ -1,0 +1,51 @@
+{
+  "object_kind": "pipeline",
+  "object_attributes": {
+    "id": 550,
+    "iid": 550,
+    "ref": "task/demo-547-editor-save",
+    "sha": "d8a23a1ba3070f84da403cfe970bf54fde9e2be9",
+    "status": "success",
+    "source": "merge_request_event",
+    "detailed_status": "success",
+    "stages": [],
+    "created_at": "2026-10-17T16:00:53Z",
+    "finished_at": "2026-10-17T16:46:33Z",
+    "duration": 0,
+    "url": "https://cnb.cool/example-org/platform/demo-repo/-/pulls/550",
+    "variables": []
+  },
+  "merge_request": {
+    "iid": 550,
+    "id": 550,
+    "title": "DEMO-532: add host-managed saving to the editor (DEMO-547)",
+    "source_branch": "task/demo-547-editor-save",
+    "target_branch": "release/staging",
+    "state": "merged",
+    "url": "https://cnb.cool/example-org/platform/demo-repo/-/pulls/550"
+  },
+  "user": {
+    "id": 1,
+    "name": "Alice",
+    "username": "alice",
+    "avatar_url": null
+  },
+  "project": {
+    "id": 1000000000983950445,
+    "name": "demo-repo",
+    "path_with_namespace": "example-org/platform/demo-repo",
+    "web_url": "https://cnb.cool/example-org/platform/demo-repo"
+  },
+  "commit": {
+    "id": "d8a23a1ba3070f84da403cfe970bf54fde9e2be9",
+    "message": "",
+    "title": "",
+    "timestamp": "2026-10-17T16:46:33Z",
+    "url": "https://cnb.cool/example-org/platform/demo-repo/-/commit/d8a23a1ba3070f84da403cfe970bf54fde9e2be9",
+    "author": {
+      "name": "Alice",
+      "email": "alice@example.com"
+    }
+  },
+  "builds": []
+}

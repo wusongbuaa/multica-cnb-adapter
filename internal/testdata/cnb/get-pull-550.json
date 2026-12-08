@@ -1,0 +1,46 @@
+{
+  "number": "550",
+  "state": "closed",
+  "title": "DEMO-532: add host-managed saving to the editor (DEMO-547)",
+  "body": "Adds a host save mode to the editor and keeps one draft guard.\n\nCloses DEMO-547",
+  "author": {
+    "username": "alice",
+    "nickname": "Alice",
+    "email": "alice@example.com",
+    "is_npc": false
+  },
+  "reviewers": [],
+  "labels": [],
+  "base": {
+    "ref": "refs/heads/release/staging",
+    "sha": "f767dbceb53d070ee9f2cc54f870c7b4d4f1181b",
+    "repo": {
+      "id": "1000000000983950445",
+      "name": "demo-repo",
+      "path": "example-org/platform/demo-repo",
+      "web_url": "https://cnb.cool/example-org/platform/demo-repo"
+    }
+  },
+  "head": {
+    "ref": "refs/heads/task/demo-547-editor-save",
+    "sha": "d8a23a1ba3070f84da403cfe970bf54fde9e2be9",
+    "repo": {
+      "id": "1000000000983950445",
+      "name": "demo-repo",
+      "path": "example-org/platform/demo-repo",
+      "web_url": "https://cnb.cool/example-org/platform/demo-repo"
+    }
+  },
+  "blocked_on": "unblocked",
+  "merged_by": {
+    "username": "alice",
+    "nickname": "Alice",
+    "email": "alice@example.com",
+    "is_npc": false
+  },
+  "mergeable_state": "merged",
+  "is_wip": false,
+  "is_merged": true,
+  "is_force_merged": false,
+  "statuses": {}
+}

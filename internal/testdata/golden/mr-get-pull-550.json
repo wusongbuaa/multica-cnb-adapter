@@ -1,0 +1,53 @@
+{
+  "object_kind": "merge_request",
+  "event_type": "merge_request",
+  "user": {
+    "id": 1,
+    "name": "Alice",
+    "username": "alice",
+    "avatar_url": null
+  },
+  "project": {
+    "id": 1000000000983950445,
+    "name": "demo-repo",
+    "path_with_namespace": "example-org/platform/demo-repo",
+    "web_url": "https://cnb.cool/example-org/platform/demo-repo",
+    "default_branch": "release/staging"
+  },
+  "object_attributes": {
+    "id": 550,
+    "iid": 550,
+    "title": "DEMO-532: add host-managed saving to the editor (DEMO-547)",
+    "description": "Adds a host save mode to the editor and keeps one draft guard.\n\nCloses DEMO-547",
+    "state": "merged",
+    "action": "merge",
+    "draft": false,
+    "source_branch": "task/demo-547-editor-save",
+    "target_branch": "release/staging",
+    "source_project_id": 1000000000983950445,
+    "target_project_id": 1000000000983950445,
+    "url": "https://cnb.cool/example-org/platform/demo-repo/-/pulls/550",
+    "created_at": "",
+    "updated_at": "",
+    "last_commit": {
+      "id": "d8a23a1ba3070f84da403cfe970bf54fde9e2be9",
+      "message": "",
+      "timestamp": ""
+    },
+    "merge_commit_sha": "d8a23a1ba3070f84da403cfe970bf54fde9e2be9",
+    "merged_at": "",
+    "author_id": 1,
+    "merge_status": "can_be_merged",
+    "detailed_merge_status": "mergeable",
+    "labels": []
+  },
+  "labels": [],
+  "changes": {
+    "state_id": {
+      "previous": 1,
+      "current": 3
+    }
+  },
+  "reviewers": [],
+  "assignees": []
+}

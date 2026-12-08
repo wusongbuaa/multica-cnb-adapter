@@ -1,0 +1,78 @@
+{
+  "state": "success",
+  "statuses": [
+    {
+      "state": "skipped",
+      "context": "cnb/pull_request/backend-gate(backend checks)",
+      "description": "skipped",
+      "target_url": "https://cnb.cool/example-org/platform/demo-repo/-/build/logs/cnb-demo-0000001#004",
+      "created_at": "2026-10-17T16:00:54Z",
+      "updated_at": "2026-10-17T16:00:54Z"
+    },
+    {
+      "state": "skipped",
+      "context": "cnb/pull_request/console-gate(console checks)",
+      "description": "skipped",
+      "target_url": "https://cnb.cool/example-org/platform/demo-repo/-/build/logs/cnb-demo-0000001#006",
+      "created_at": "2026-10-17T16:00:54Z",
+      "updated_at": "2026-10-17T16:00:54Z"
+    },
+    {
+      "state": "success",
+      "context": "cnb/pull_request/jssdk-gate(JS SDK checks)",
+      "description": "success [5m 22s]",
+      "target_url": "https://cnb.cool/example-org/platform/demo-repo/-/build/logs/cnb-demo-0000001#007",
+      "created_at": "2026-10-17T16:00:55Z",
+      "updated_at": "2026-10-17T16:06:16Z"
+    },
+    {
+      "state": "skipped",
+      "context": "cnb/pull_request/node-policy(dependency policy)",
+      "description": "skipped",
+      "target_url": "https://cnb.cool/example-org/platform/demo-repo/-/build/logs/cnb-demo-0000001#001",
+      "created_at": "2026-10-17T16:00:54Z",
+      "updated_at": "2026-10-17T16:00:54Z"
+    },
+    {
+      "state": "skipped",
+      "context": "cnb/pull_request/nodesdk-gate(Node SDK checks)",
+      "description": "skipped",
+      "target_url": "https://cnb.cool/example-org/platform/demo-repo/-/build/logs/cnb-demo-0000001#008",
+      "created_at": "2026-10-17T16:00:54Z",
+      "updated_at": "2026-10-17T16:00:54Z"
+    },
+    {
+      "state": "skipped",
+      "context": "cnb/pull_request/package-intent(package release intent)",
+      "description": "skipped",
+      "target_url": "https://cnb.cool/example-org/platform/demo-repo/-/build/logs/cnb-demo-0000001#003",
+      "created_at": "2026-10-17T16:00:54Z",
+      "updated_at": "2026-10-17T16:00:54Z"
+    },
+    {
+      "state": "success",
+      "context": "cnb/pull_request/repo-contract(repository contract)",
+      "description": "success [3m 29s]",
+      "target_url": "https://cnb.cool/example-org/platform/demo-repo/-/build/logs/cnb-demo-0000001#002",
+      "created_at": "2026-10-17T16:00:56Z",
+      "updated_at": "2026-10-17T16:04:24Z"
+    },
+    {
+      "state": "success",
+      "context": "cnb/pull_request/required-summary(required checks summary)",
+      "description": "success [5m 22s]",
+      "target_url": "https://cnb.cool/example-org/platform/demo-repo/-/build/logs/cnb-demo-0000001#009",
+      "created_at": "2026-10-17T16:00:54Z",
+      "updated_at": "2026-10-17T16:06:17Z"
+    },
+    {
+      "state": "skipped",
+      "context": "cnb/pull_request/web-gate(web checks)",
+      "description": "skipped",
+      "target_url": "https://cnb.cool/example-org/platform/demo-repo/-/build/logs/cnb-demo-0000001#005",
+      "created_at": "2026-10-17T16:00:54Z",
+      "updated_at": "2026-10-17T16:00:54Z"
+    }
+  ],
+  "sha": "733d1974aa85edb0d71a00396c5aff33cca4eb9c"
+}

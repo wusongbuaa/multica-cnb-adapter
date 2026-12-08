@@ -1,0 +1,51 @@
+{
+  "object_kind": "pipeline",
+  "object_attributes": {
+    "id": 548,
+    "iid": 548,
+    "ref": "agent/demo/c11a7d06e30e",
+    "sha": "814174981880648827346b29ac599ad7ead92408",
+    "status": "success",
+    "source": "merge_request_event",
+    "detailed_status": "success",
+    "stages": [],
+    "created_at": "2026-10-17T06:18:40Z",
+    "finished_at": "2026-10-17T14:47:41Z",
+    "duration": 0,
+    "url": "https://cnb.cool/example-org/platform/demo-repo/-/pulls/548",
+    "variables": []
+  },
+  "merge_request": {
+    "iid": 548,
+    "id": 548,
+    "title": "feat(chat): DEMO-545 submit and send messages from the workbench",
+    "source_branch": "agent/demo/c11a7d06e30e",
+    "target_branch": "release/staging",
+    "state": "closed",
+    "url": "https://cnb.cool/example-org/platform/demo-repo/-/pulls/548"
+  },
+  "user": {
+    "id": 1,
+    "name": "Alice",
+    "username": "alice",
+    "avatar_url": null
+  },
+  "project": {
+    "id": 1000000000983950445,
+    "name": "demo-repo",
+    "path_with_namespace": "example-org/platform/demo-repo",
+    "web_url": "https://cnb.cool/example-org/platform/demo-repo"
+  },
+  "commit": {
+    "id": "814174981880648827346b29ac599ad7ead92408",
+    "message": "",
+    "title": "",
+    "timestamp": "2026-10-17T14:47:41Z",
+    "url": "https://cnb.cool/example-org/platform/demo-repo/-/commit/814174981880648827346b29ac599ad7ead92408",
+    "author": {
+      "name": "Alice",
+      "email": "alice@example.com"
+    }
+  },
+  "builds": []
+}
