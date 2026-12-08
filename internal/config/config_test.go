@@ -28,7 +28,7 @@ func TestDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.ListenAddr != ":8080" || cfg.StateDir != "data" || cfg.PollInterval != 3*time.Minute ||
+	if cfg.ListenAddr != ":8080" || cfg.PollInterval != 3*time.Minute ||
 		cfg.ChecksWatch != 6*time.Hour || cfg.PageSize != 50 || cfg.CNBAPIURL != "https://api.cnb.cool" ||
 		cfg.GitLabUsername != "multica-cnb-adapter" || cfg.LogLevel != slog.LevelInfo {
 		t.Fatalf("unexpected defaults: %+v", cfg)
@@ -76,6 +76,7 @@ func TestInvalidValuesAreRejected(t *testing.T) {
 		"ADAPTER_MULTICA_WEBHOOK_URL":  "multica.example.com/hook",
 		"ADAPTER_LOG_FORMAT":           "xml",
 		"ADAPTER_LOG_LEVEL":            "loud",
+		"ADAPTER_STATE_DIR":            "/data",
 	}
 	for key, value := range cases {
 		env := minimal()
@@ -109,6 +110,7 @@ EMPTY=
 }
 
 func TestProcessEnvironmentWinsOverTheEnvFile(t *testing.T) {
+	t.Setenv(HomeEnv, t.TempDir())
 	t.Setenv("ADAPTER_CNB_TOKEN", "from-process")
 	dir := t.TempDir()
 	path := dir + "/env"

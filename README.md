@@ -28,40 +28,55 @@ Multica 不需要任何改动。
 
 需要 linux 或 macOS（amd64 / arm64）。
 
-### Docker（推荐用于服务器）
+无论用哪种方式运行，适配器只用一个目录：`~/.multica-cnb-adapter`（可用环境变量 `ADAPTER_HOME` 改到别处）。
 
-```bash
-cp .env.example adapter.env   # 填写配置，见下文
-docker run -d --name multica-cnb-adapter --restart unless-stopped \
-  --env-file adapter.env \
-  -p 127.0.0.1:8080:8080 \
-  -v multica-cnb-adapter-data:/data \
-  ghcr.io/wusongbuaa/multica-cnb-adapter:latest
 ```
-
-或者用 [`deploy/docker-compose.yml`](deploy/docker-compose.yml)。
-
-镜像基于 distroless，以非 root 用户（uid 65532）运行，状态保存在 `/data`，自带 `HEALTHCHECK`。
-如果把宿主机目录挂到 `/data`，先 `chown 65532:65532` 该目录。
+~/.multica-cnb-adapter/
+  env          配置（0600，含密钥）
+  state.json   已投递的状态，删掉它下一轮按冷启动处理
+```
 
 ### npm
 
 ```bash
 npm install -g multica-cnb-adapter
-multica-cnb-adapter serve --env-file /etc/multica-cnb-adapter/env
+multica-cnb-adapter init      # 生成 ~/.multica-cnb-adapter/env，填好必填项
+multica-cnb-adapter check     # 检查 CNB 和 Multica 两侧的凭据
+multica-cnb-adapter serve
 ```
 
 npm 包只是一个启动器，真正的程序是对应平台的 Go 静态二进制（通过 `multica-cnb-adapter-<os>-<arch>` 可选依赖安装，安装过程不下载任何东西，也不运行安装脚本）。
 不要用 `--omit=optional` 安装。
 
+### Docker
+
+把宿主机上的 `~/.multica-cnb-adapter` 挂到容器的 `/multica-cnb-adapter`（镜像里的 `ADAPTER_HOME`），容器以目录所有者的身份运行，所以文件归属和权限都和直接安装时一样：
+
+```bash
+IMAGE=ghcr.io/wusongbuaa/multica-cnb-adapter:latest
+mkdir -m 700 -p ~/.multica-cnb-adapter
+docker run --rm --user "$(id -u):$(id -g)" -v ~/.multica-cnb-adapter:/multica-cnb-adapter $IMAGE init
+# 编辑 ~/.multica-cnb-adapter/env 填好必填项
+docker run --rm --user "$(id -u):$(id -g)" -v ~/.multica-cnb-adapter:/multica-cnb-adapter $IMAGE check
+docker run -d --name multica-cnb-adapter --restart unless-stopped \
+  --user "$(id -u):$(id -g)" \
+  -v ~/.multica-cnb-adapter:/multica-cnb-adapter \
+  -p 127.0.0.1:8080:8080 \
+  $IMAGE
+```
+
+或者用 [`deploy/docker-compose.yml`](deploy/docker-compose.yml)。改了 `env` 之后 `docker restart multica-cnb-adapter` 生效。
+
+镜像基于 distroless，默认以非 root 用户（uid 65532）运行，自带 `HEALTHCHECK`。也可以不挂宿主机目录：用具名卷 `-v multica-cnb-adapter:/multica-cnb-adapter` 保存状态，配置用 `--env-file` 或 `-e` 传入。
+
 ### 二进制
 
-从 [Releases](https://github.com/wusongbuaa/multica-cnb-adapter/releases) 下载对应平台的压缩包，或者 `go install github.com/wusongbuaa/multica-cnb-adapter/cmd/multica-cnb-adapter@latest`。
+从 [Releases](https://github.com/wusongbuaa/multica-cnb-adapter/releases) 下载对应平台的压缩包，或者 `go install github.com/wusongbuaa/multica-cnb-adapter/cmd/multica-cnb-adapter@latest`，用法同 npm。
 
 ## 配置
 
-全部配置来自 `ADAPTER_*` 环境变量。`--env-file FILE` 可以从 `KEY=VALUE` 文件加载，进程环境变量优先。
-[`.env.example`](.env.example) 列出了全部配置项及默认值，同一个文件也能直接给 `docker run --env-file` 用。
+全部配置都是 `ADAPTER_*` 环境变量。适配器启动时读取 `~/.multica-cnb-adapter/env`（不存在则跳过），也可以用 `--env-file FILE` 指定别的文件；进程环境变量优先于文件。
+`multica-cnb-adapter init --print` 输出带注释的完整模板（即 [`internal/config/env.example`](internal/config/env.example)），同一个文件也能直接给 `docker run --env-file` 用。
 
 | 变量 | 必填 | 默认值 | 说明 |
 |---|---|---|---|
@@ -73,14 +88,14 @@ npm 包只是一个启动器，真正的程序是对应平台的 Go 静态二进
 | `ADAPTER_POLL_PAGE_SIZE` | | `50` | 每个仓库每轮读取最近更新的 PR 数（1–100） |
 | `ADAPTER_CHECKS_WATCH_TIMEOUT` | | `6h` | 未完成 CI 的最长跟踪时间，见下文；`0` 关闭 |
 | `ADAPTER_LISTEN_ADDR` | | `:8080` | HTTP 监听地址 |
-| `ADAPTER_STATE_DIR` | | `data`（镜像内为 `/data`） | `state.json` 所在目录 |
 | `ADAPTER_GITLAB_USERNAME` | | `multica-cnb-adapter` | Multica 里显示的连接账号名 |
 | `ADAPTER_GITLAB_TOKEN` | | | 设置后 Multica 必须用它作为连接 token；为空则接受任意 token |
 | `ADAPTER_ADMIN_TOKEN` | | | 设置后启用 `POST /admin/poll` |
 | `ADAPTER_CNB_API_URL` / `ADAPTER_CNB_WEB_URL` | | `https://api.cnb.cool` / `https://cnb.cool` | 私有化部署的 CNB 地址 |
 | `ADAPTER_LOG_LEVEL` / `ADAPTER_LOG_FORMAT` | | `info` / `text` | 日志级别；`text` 或 `json`，输出到 stderr |
+| `ADAPTER_HOME` | | `~/.multica-cnb-adapter`（镜像内为 `/multica-cnb-adapter`） | 配置和状态所在目录。只能用环境变量设置，不能写进 env 文件 |
 
-配置有误时进程拒绝启动，并一次性列出所有问题。
+配置有误时进程拒绝启动，并一次性列出所有问题。env 文件权限比 0600 宽时会在日志里警告。
 
 ## 接入步骤
 
@@ -91,8 +106,7 @@ npm 包只是一个启动器，真正的程序是对应平台的 Go 静态二进
 5. 运行检查：
 
    ```bash
-   multica-cnb-adapter check --env-file adapter.env
-   # docker: docker run --rm --env-file adapter.env ghcr.io/wusongbuaa/multica-cnb-adapter check
+   multica-cnb-adapter check
    ```
 
    它会读取每个仓库的一个 PR，并向 Multica 发一个 Multica 会忽略的测试事件：401 表示 secret 不对，404 表示 webhook URL 里的连接 id 不对。
@@ -128,7 +142,7 @@ curl -s -X POST -H "Authorization: Bearer $ADAPTER_ADMIN_TOKEN" 'localhost:8080/
 | 投递 401 | `ADAPTER_MULTICA_WEBHOOK_SECRET` 与 Multica 不一致 |
 | 投递 404 | webhook URL 里的连接 id 不对（连接被重建过？） |
 | 投递成功但 Multica 没变化 | PR 的 `updated_at` 没比 Multica 里记录的新，Multica 会静默丢弃 |
-| 启动报 `cannot load state` | `state.json` 损坏；移走它即可，下一轮按冷启动处理 |
+| 启动报 `cannot load state` | `~/.multica-cnb-adapter/state.json` 损坏；移走它即可，下一轮按冷启动处理 |
 
 ## 开发
 

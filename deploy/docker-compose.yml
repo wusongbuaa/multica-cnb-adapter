@@ -1,17 +1,17 @@
-# docker compose -f deploy/docker-compose.yml up -d
+# The adapter's home directory on the host, ~/.multica-cnb-adapter, holds the
+# env file and state.json, exactly as for an npm or binary install. Create it
+# first (see the README), then:
 #
-# Put the configuration in deploy/adapter.env (copy .env.example). Publish the
-# port only where Multica can reach it; the adapter has no business being on
-# the public internet.
+#   ADAPTER_UID=$(id -u) ADAPTER_GID=$(id -g) docker compose -f deploy/docker-compose.yml up -d
+#
+# The container runs as that user so it can read the env file and write
+# state.json. Publish the port only where Multica can reach it.
 services:
   multica-cnb-adapter:
     image: ghcr.io/wusongbuaa/multica-cnb-adapter:latest
     restart: unless-stopped
-    env_file: adapter.env
+    user: "${ADAPTER_UID:-1000}:${ADAPTER_GID:-1000}"
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
-      - adapter-data:/data
-
-volumes:
-  adapter-data:
+      - ~/.multica-cnb-adapter:/multica-cnb-adapter

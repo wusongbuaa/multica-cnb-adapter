@@ -1,9 +1,10 @@
 // Package config loads and validates the adapter configuration.
 //
 // Every setting is an environment variable with the ADAPTER_ prefix. An env
-// file (KEY=VALUE lines) can supply them too; a variable already set in the
-// process environment wins over the file, so `docker run -e` and systemd
-// overrides behave as expected.
+// file (KEY=VALUE lines) can supply them too: the one given with --env-file,
+// or else the env file in the adapter's home directory if there is one. A
+// variable already set in the process environment wins over the file, so
+// `docker run -e` and systemd overrides behave as expected.
 package config
 
 import (
@@ -14,6 +15,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -22,7 +24,6 @@ import (
 // Defaults for optional settings.
 const (
 	DefaultListenAddr     = ":8080"
-	DefaultStateDir       = "data"
 	DefaultCNBAPIURL      = "https://api.cnb.cool"
 	DefaultCNBWebURL      = "https://cnb.cool"
 	DefaultGitLabUsername = "multica-cnb-adapter"
@@ -36,8 +37,12 @@ const (
 
 // Config is a validated configuration.
 type Config struct {
+	// Home is the directory holding the env file and state.json.
+	Home string
+	// EnvFile is the env file that was loaded, or "" if none was.
+	EnvFile string
+
 	ListenAddr string
-	StateDir   string
 
 	MulticaWebhookURL    string
 	MulticaWebhookSecret string
@@ -68,28 +73,38 @@ type Config struct {
 // Env is a lookup over environment variables.
 type Env func(key string) (string, bool)
 
-// Load builds a Config from the process environment, after applying envFile
-// (if non-empty) underneath it.
+// Load builds a Config from the process environment, with an env file
+// underneath it: envFile if given (it must exist), otherwise the env file in
+// the home directory if it exists.
 func Load(envFile string) (Config, error) {
-	values := map[string]string{}
-	if envFile != "" {
-		f, err := os.Open(envFile)
-		if err != nil {
-			return Config{}, fmt.Errorf("open env file: %w", err)
-		}
-		defer f.Close()
-		values, err = ParseEnvFile(f)
-		if err != nil {
-			return Config{}, fmt.Errorf("%s: %w", envFile, err)
-		}
+	home, err := Home()
+	if err != nil {
+		return Config{}, err
 	}
-	return FromEnv(func(key string) (string, bool) {
+	explicit := envFile != ""
+	if !explicit {
+		envFile = filepath.Join(home, EnvFileName)
+	}
+	values, err := readEnvFile(envFile)
+	switch {
+	case err == nil:
+	case !explicit && isNotExist(err):
+		envFile, values = "", nil
+	default:
+		return Config{}, fmt.Errorf("env file: %w", err)
+	}
+	if _, ok := values[HomeEnv]; ok {
+		return Config{}, fmt.Errorf("%s: %s cannot be set in an env file because it decides where the env file is; set it in the process environment", envFile, HomeEnv)
+	}
+	cfg, err := FromEnv(func(key string) (string, bool) {
 		if v, ok := os.LookupEnv(key); ok {
 			return v, true
 		}
 		v, ok := values[key]
 		return v, ok
 	})
+	cfg.Home, cfg.EnvFile = home, envFile
+	return cfg, err
 }
 
 // ParseEnvFile reads KEY=VALUE lines. Blank lines and # comments are skipped,
@@ -140,7 +155,6 @@ func FromEnv(env Env) (Config, error) {
 
 	cfg := Config{
 		ListenAddr:           get("ADAPTER_LISTEN_ADDR", DefaultListenAddr),
-		StateDir:             get("ADAPTER_STATE_DIR", DefaultStateDir),
 		MulticaWebhookURL:    required("ADAPTER_MULTICA_WEBHOOK_URL", "the webhook URL shown when connecting a self-hosted GitLab in Multica"),
 		MulticaWebhookSecret: required("ADAPTER_MULTICA_WEBHOOK_SECRET", "the webhook secret shown next to that URL"),
 		CNBToken:             required("ADAPTER_CNB_TOKEN", "a CNB access token with repo-pr:r on every watched repository"),
@@ -152,6 +166,9 @@ func FromEnv(env Env) (Config, error) {
 		LogFormat:            strings.ToLower(get("ADAPTER_LOG_FORMAT", "text")),
 	}
 
+	if get("ADAPTER_STATE_DIR", "") != "" {
+		errs = append(errs, fmt.Errorf("ADAPTER_STATE_DIR is no longer supported: state.json lives in the home directory (%s, default ~/%s)", HomeEnv, DirName))
+	}
 	for _, repo := range strings.Split(get("ADAPTER_CNB_REPOS", ""), ",") {
 		if repo = strings.Trim(strings.TrimSpace(repo), "/"); repo != "" {
 			cfg.Repos = append(cfg.Repos, repo)

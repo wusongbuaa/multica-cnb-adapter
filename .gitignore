@@ -1,6 +1,4 @@
 /dist/
-/data/
 /multica-cnb-adapter
 .env
 *.env
-!.env.example

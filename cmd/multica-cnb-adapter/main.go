@@ -29,13 +29,17 @@ import (
 const usage = `multica-cnb-adapter connects CNB repositories to Multica as a self-hosted GitLab.
 
 Usage:
-  multica-cnb-adapter serve [--env-file FILE]   run the adapter
+  multica-cnb-adapter init [--print]            create the env file to fill in (--print: write it to stdout)
   multica-cnb-adapter check [--env-file FILE]   validate configuration, CNB access and the Multica webhook
+  multica-cnb-adapter serve [--env-file FILE]   run the adapter
   multica-cnb-adapter healthcheck               exit 0 if the local adapter answers /healthz
   multica-cnb-adapter version                   print the version
 
-Configuration is read from ADAPTER_* environment variables; --env-file loads
-KEY=VALUE lines underneath them. See https://github.com/wusongbuaa/multica-cnb-adapter
+Everything lives in the home directory, ~/.multica-cnb-adapter (set ADAPTER_HOME
+to move it): the env file "env" and the state file "state.json". Settings are
+ADAPTER_* environment variables; the env file, or the one given with
+--env-file, supplies those not set in the environment.
+See https://github.com/wusongbuaa/multica-cnb-adapter
 `
 
 func main() {
@@ -49,6 +53,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	cmd, rest := args[0], args[1:]
 	switch cmd {
+	case "init":
+		return initHome(rest, stdout, stderr)
 	case "serve":
 		return serve(rest, stderr)
 	case "check":
@@ -96,6 +102,15 @@ func serve(args []string, stderr io.Writer) int {
 		return 2
 	}
 	log := newLogger(cfg, stderr)
+	if err := os.MkdirAll(cfg.Home, 0o700); err != nil {
+		log.Error("cannot create the home directory", "home", cfg.Home, "err", err)
+		return 1
+	}
+	if cfg.EnvFile != "" {
+		if info, err := os.Stat(cfg.EnvFile); err == nil && info.Mode().Perm()&0o077 != 0 {
+			log.Warn("the env file holds secrets but is readable by other users; chmod 600 it", "env_file", cfg.EnvFile, "mode", info.Mode().Perm().String())
+		}
+	}
 
 	p := &poller.Poller{
 		CNB:         cnb.NewClient(cfg.CNBAPIURL, cfg.CNBToken),
@@ -104,7 +119,7 @@ func serve(args []string, stderr io.Writer) int {
 		Repos:       cfg.Repos,
 		PageSize:    cfg.PageSize,
 		ChecksWatch: cfg.ChecksWatch,
-		StatePath:   filepath.Join(cfg.StateDir, poller.StateFileName),
+		StatePath:   filepath.Join(cfg.Home, poller.StateFileName),
 	}
 	if err := p.Init(); err != nil {
 		log.Error("cannot load state; move the file aside to start fresh (the first cycle is then silent)", "err", err)
@@ -126,7 +141,7 @@ func serve(args []string, stderr io.Writer) int {
 	}
 	log.Info("multica-cnb-adapter started", "version", version.Version, "listen", ln.Addr().String(),
 		"repos", cfg.Repos, "poll_interval", cfg.PollInterval.String(), "checks_watch", cfg.ChecksWatch.String(),
-		"state", p.StatePath)
+		"env_file", cfg.EnvFile, "state", p.StatePath)
 
 	go p.Run(ctx, cfg.PollInterval)
 	errc := make(chan error, 1)
@@ -193,13 +208,54 @@ func check(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// healthcheck probes the local /healthz, for container health checks. It only
-// reads ADAPTER_LISTEN_ADDR so it works without the full configuration.
-func healthcheck(stderr io.Writer) int {
-	addr := os.Getenv("ADAPTER_LISTEN_ADDR")
-	if addr == "" {
-		addr = config.DefaultListenAddr
+// initHome creates the home directory and an env file to fill in. It never
+// overwrites an existing env file.
+func initHome(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	printOnly := fs.Bool("print", false, "write the env file template to stdout instead of creating the file")
+	if err := fs.Parse(args); err != nil {
+		return 2
 	}
+	if *printOnly {
+		fmt.Fprint(stdout, config.EnvTemplate)
+		return 0
+	}
+	path, err := config.DefaultEnvFile()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		fmt.Fprintf(stderr, "%s already exists; edit it, or move it away to start over\n", path)
+		return 1
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if _, err := io.WriteString(f, config.EnvTemplate); err != nil {
+		f.Close()
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if err := f.Close(); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Created %s\n\nFill in the required values, then run:\n  multica-cnb-adapter check\n  multica-cnb-adapter serve\n", path)
+	return 0
+}
+
+// healthcheck probes the local /healthz, for container health checks. It only
+// resolves ADAPTER_LISTEN_ADDR so it works without the full configuration.
+func healthcheck(stderr io.Writer) int {
+	addr := config.ListenAddr()
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		fmt.Fprintln(stderr, err)

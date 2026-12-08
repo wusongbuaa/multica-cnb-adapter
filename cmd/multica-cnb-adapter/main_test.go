@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -22,6 +24,7 @@ func TestVersionAndUsage(t *testing.T) {
 }
 
 func TestServeRefusesAnIncompleteConfiguration(t *testing.T) {
+	t.Setenv("ADAPTER_HOME", t.TempDir())
 	t.Setenv("ADAPTER_CNB_TOKEN", "")
 	var out, errOut bytes.Buffer
 	if code := run([]string{"serve", "--env-file", "/nonexistent/env"}, &out, &errOut); code != 2 {
@@ -49,6 +52,7 @@ func TestCheckReportsBothSides(t *testing.T) {
 	}))
 	defer multicaSrv.Close()
 
+	t.Setenv("ADAPTER_HOME", t.TempDir())
 	t.Setenv("ADAPTER_MULTICA_WEBHOOK_URL", multicaSrv.URL+"/api/webhooks/vcs/x")
 	t.Setenv("ADAPTER_MULTICA_WEBHOOK_SECRET", "right")
 	t.Setenv("ADAPTER_CNB_TOKEN", "tok")
@@ -73,5 +77,61 @@ func TestCheckReportsBothSides(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output lacks %q:\n%s", want, out.String())
 		}
+	}
+}
+
+func TestInitCreatesAPrivateEnvFileAndNeverOverwritesIt(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "adapter-home")
+	t.Setenv("ADAPTER_HOME", home)
+	var out, errOut bytes.Buffer
+	if code := run([]string{"init"}, &out, &errOut); code != 0 {
+		t.Fatalf("init: %d %s", code, errOut.String())
+	}
+	path := filepath.Join(home, "env")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("env file mode %v", info.Mode().Perm())
+	}
+	if dir, _ := os.Stat(home); dir.Mode().Perm() != 0o700 {
+		t.Fatalf("home mode %v", dir.Mode().Perm())
+	}
+	if err := os.WriteFile(path, []byte("ADAPTER_CNB_TOKEN=mine\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"init"}, &out, &errOut); code != 1 {
+		t.Fatalf("second init: %d", code)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "ADAPTER_CNB_TOKEN=mine\n" {
+		t.Fatalf("init overwrote the env file: %q", got)
+	}
+}
+
+func TestInitPrintWritesTheTemplateOnly(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "adapter-home")
+	t.Setenv("ADAPTER_HOME", home)
+	var out, errOut bytes.Buffer
+	if code := run([]string{"init", "--print"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "ADAPTER_CNB_TOKEN=") {
+		t.Fatalf("init --print: %d %q", code, out.String())
+	}
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Fatalf("init --print created %s", home)
+	}
+}
+
+func TestCheckReadsTheEnvFileInTheHomeDirectory(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("ADAPTER_HOME", home)
+	// An unreachable but complete configuration: check must get past config
+	// loading (exit 1 for the failed probes, not 2 for a config error).
+	content := "ADAPTER_MULTICA_WEBHOOK_URL=http://127.0.0.1:1/h\nADAPTER_MULTICA_WEBHOOK_SECRET=s\nADAPTER_CNB_TOKEN=t\nADAPTER_CNB_API_URL=http://127.0.0.1:1\nADAPTER_CNB_REPOS=org/a\n"
+	if err := os.WriteFile(filepath.Join(home, "env"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if code := run([]string{"check"}, &out, &errOut); code != 1 {
+		t.Fatalf("check: %d\n%s%s", code, out.String(), errOut.String())
 	}
 }
