@@ -36,18 +36,6 @@ Multica 不需要任何改动。
   state.json   已投递的状态，删掉它下一轮按冷启动处理
 ```
 
-### npm
-
-```bash
-npm install -g multica-cnb-adapter
-multica-cnb-adapter init      # 生成 ~/.multica-cnb-adapter/env，填好必填项
-multica-cnb-adapter check     # 检查 CNB 和 Multica 两侧的凭据
-multica-cnb-adapter serve
-```
-
-npm 包只是一个启动器，真正的程序是对应平台的 Go 静态二进制（通过 `multica-cnb-adapter-<os>-<arch>` 可选依赖安装，安装过程不下载任何东西，也不运行安装脚本）。
-不要用 `--omit=optional` 安装。
-
 ### Docker
 
 把宿主机上的 `~/.multica-cnb-adapter` 挂到容器的 `/multica-cnb-adapter`（镜像里的 `ADAPTER_HOME`），容器以目录所有者的身份运行，所以文件归属和权限都和直接安装时一样：
@@ -71,7 +59,23 @@ docker run -d --name multica-cnb-adapter --restart unless-stopped \
 
 ### 二进制
 
-从 [Releases](https://github.com/wusongbuaa/multica-cnb-adapter/releases) 下载对应平台的压缩包，或者 `go install github.com/wusongbuaa/multica-cnb-adapter/cmd/multica-cnb-adapter@latest`，用法同 npm。
+单个静态二进制，没有运行时依赖。从 [Releases](https://github.com/wusongbuaa/multica-cnb-adapter/releases) 下载，或者：
+
+```bash
+OS=$(uname -s | tr '[:upper:]' '[:lower:]')                       # linux / darwin
+ARCH=$(uname -m); case $ARCH in x86_64) ARCH=amd64;; aarch64) ARCH=arm64;; esac
+FILE=multica-cnb-adapter_${OS}_${ARCH}.tar.gz
+BASE=https://github.com/wusongbuaa/multica-cnb-adapter/releases/latest/download   # 指定版本：.../releases/download/v0.1.0
+curl -fsSLO "$BASE/$FILE" && curl -fsSLO "$BASE/checksums.txt"
+grep " $FILE\$" checksums.txt | shasum -a 256 -c                  # 校验
+tar -xzf "$FILE" multica-cnb-adapter && sudo install -m 755 multica-cnb-adapter /usr/local/bin/
+
+multica-cnb-adapter init      # 生成 ~/.multica-cnb-adapter/env，填好必填项
+multica-cnb-adapter check     # 检查 CNB 和 Multica 两侧的凭据
+multica-cnb-adapter serve
+```
+
+也可以 `go install github.com/wusongbuaa/multica-cnb-adapter/cmd/multica-cnb-adapter@latest`（版本号会显示为 `dev`）。
 
 ## 配置
 
@@ -149,12 +153,12 @@ curl -s -X POST -H "Authorization: Bearer $ADAPTER_ADMIN_TOKEN" 'localhost:8080/
 ```bash
 make lint test      # gofmt、go mod tidy、go vet、go test -race
 make build          # 本机二进制
-make snapshot       # 用 GoReleaser 构建全部产物（压缩包、镜像、npm 包），不发布
+make snapshot       # 用 GoReleaser 构建全部产物（压缩包、镜像），不发布
 ```
 
 `internal/testdata` 里是脱敏后的 CNB 接口响应和对应的 GitLab payload 期望输出，`internal/gitlab` 的测试逐项比对，协议翻译的任何改动都会体现在这里。
 
-发布：推送 `v*` tag，GitHub Actions 用 GoReleaser 构建并发布 Release 和 `ghcr.io` 镜像，再发布 npm 包（带 provenance）。带 `-` 的版本（如 `v0.2.0-rc.1`）发布到 npm 的 `next` tag。
+发布：推送 `v*` tag，GitHub Actions 用 GoReleaser 构建并发布 Release（各平台压缩包和 `checksums.txt`）和 `ghcr.io` 多架构镜像。带 `-` 的版本（如 `v0.2.0-rc.1`）标为预发布，不更新镜像的 `latest` 标签，也不算 `releases/latest`。
 
 ## 许可
 
