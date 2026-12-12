@@ -27,6 +27,7 @@ type fakeCNB struct {
 	details map[int64]cnb.Pull
 	checks  cnb.CommitStatuses
 	bodies  map[int64]string
+	files   map[int64][]cnb.PullFile
 	errs    map[string]error
 	calls   []string
 }
@@ -37,6 +38,7 @@ func newFakeCNB() *fakeCNB {
 		details: map[int64]cnb.Pull{},
 		checks:  cnb.CommitStatuses{State: "success"},
 		bodies:  map[int64]string{},
+		files:   map[int64][]cnb.PullFile{},
 		errs:    map[string]error{},
 	}
 }
@@ -87,6 +89,15 @@ func (f *fakeCNB) CommitStatuses(_ context.Context, _ string, n int64) (cnb.Comm
 	return f.checks, nil
 }
 
+func (f *fakeCNB) PullFiles(_ context.Context, _ string, n int64) ([]cnb.PullFile, error) {
+	key := "files:" + itoa(n)
+	f.calls = append(f.calls, key)
+	if err := f.errs[key]; err != nil {
+		return nil, err
+	}
+	return f.files[n], nil
+}
+
 func (f *fakeCNB) User(_ context.Context, name string) (cnb.User, error) {
 	f.calls = append(f.calls, "user:"+name)
 	return cnb.User{Username: name}, nil
@@ -100,9 +111,15 @@ type sent struct {
 type fakeSender struct {
 	sent []sent
 	err  error
+	// during runs inside Send, as Multica's callbacks do while it handles
+	// a delivery.
+	during func(event string)
 }
 
 func (s *fakeSender) Send(_ context.Context, event string, payload any) error {
+	if s.during != nil {
+		s.during(event)
+	}
 	if s.err != nil {
 		return s.err
 	}
@@ -454,5 +471,92 @@ func TestAnUnreadableStateFileIsAnError(t *testing.T) {
 	p := &Poller{StatePath: path}
 	if err := p.Init(); err == nil {
 		t.Fatal("expected an error")
+	}
+}
+
+// ---- change counts ---------------------------------------------------------
+
+func file(name string, add, del int64) cnb.PullFile {
+	return cnb.PullFile{Filename: name, Additions: cnb.Int{Value: add, Valid: true}, Deletions: cnb.Int{Value: del, Valid: true}}
+}
+
+// warmChanged leaves the harness one cycle away from delivering a Merge
+// Request Hook for PR 550.
+func warmChanged(t *testing.T, h *harness) {
+	t.Helper()
+	pr := openPull(t)
+	h.cnb.setPulls(repo, pr)
+	h.cycle()
+	pr.UpdatedAt = "2030-01-01T00:00:00Z"
+	h.cnb.setPulls(repo, pr)
+}
+
+func TestChangeCountsAreReadyWhileTheHookIsDelivered(t *testing.T) {
+	h := newHarness(t, 0)
+	warmChanged(t, h)
+	h.cnb.files[550] = []cnb.PullFile{file("a.go", 20, 1), file("b.go", 6, 1), file("c.md", 0, 0)}
+
+	var during DiffStats
+	var found bool
+	h.sender.during = func(event string) {
+		if event == gitlab.MergeRequestHook {
+			// Multica asks with CNB's casing while the cycle holds the
+			// poller lock; this must neither block nor miss.
+			during, found = h.p.DiffStats(strings.ToUpper(repo), 550)
+		}
+	}
+	if st := h.cycle(); st.MREvents != 1 || len(st.Errors) != 0 {
+		t.Fatalf("stats: %+v", st)
+	}
+	if want := (DiffStats{Additions: 26, Deletions: 2, Files: 3}); !found || during != want {
+		t.Fatalf("during delivery: found=%v %+v, want %+v", found, during, want)
+	}
+}
+
+func TestAFailedChangeCountsReadStillDeliversAndForgetsOldCounts(t *testing.T) {
+	h := newHarness(t, 0)
+	warmChanged(t, h)
+	h.cnb.files[550] = []cnb.PullFile{file("a.go", 1, 1)}
+	h.cycle()
+	if _, ok := h.p.DiffStats(repo, 550); !ok {
+		t.Fatal("counts not recorded")
+	}
+
+	pr := openPull(t)
+	pr.UpdatedAt = "2031-01-01T00:00:00Z"
+	h.cnb.setPulls(repo, pr)
+	h.cnb.errs["files:550"] = errors.New("HTTP 502")
+	st := h.cycle()
+	if st.MREvents != 1 || len(st.Errors) != 0 {
+		t.Fatalf("the counts are cosmetic and must not hold the event: %+v", st)
+	}
+	if _, ok := h.p.DiffStats(repo, 550); ok {
+		t.Fatal("counts from an older head must not answer for the new one")
+	}
+}
+
+func TestARateLimitedChangeCountsReadStillDeliversTheHook(t *testing.T) {
+	h := newHarness(t, 0)
+	warmChanged(t, h)
+	h.cnb.errs["files:550"] = &cnb.StatusError{Code: 429, Path: "/x"}
+	st := h.cycle()
+	if st.MREvents != 1 || !st.RateLimited {
+		t.Fatalf("stats: %+v", st)
+	}
+}
+
+func TestColdAndDryRunCyclesReadNoChangeCounts(t *testing.T) {
+	h := newHarness(t, 0)
+	h.cnb.setPulls(repo, openPull(t))
+	h.cycle()
+	if h.cnb.called("files:") {
+		t.Fatal("cold cycle read change counts")
+	}
+	pr := openPull(t)
+	pr.UpdatedAt = "2030-01-01T00:00:00Z"
+	h.cnb.setPulls(repo, pr)
+	h.cycle(Options{DryRun: true})
+	if h.cnb.called("files:") {
+		t.Fatal("dry run read change counts")
 	}
 }

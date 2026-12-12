@@ -126,3 +126,11 @@ type CommitStatuses struct {
 	State    string   `json:"state"`
 	Statuses []Status `json:"statuses"`
 }
+
+// PullFile is one changed file of a pull request. Only the line counts are
+// read; the patch is ignored.
+type PullFile struct {
+	Filename  string `json:"filename"`
+	Additions Int    `json:"additions"`
+	Deletions Int    `json:"deletions"`
+}

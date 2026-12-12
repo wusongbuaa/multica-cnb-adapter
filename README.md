@@ -7,7 +7,7 @@ Multica 不需要任何改动。
 适配器只做两件事：
 
 1. 轮询 CNB OpenAPI，把 PR 和 CI 状态的变化翻译成 GitLab 的 `Merge Request Hook` / `Pipeline Hook`，投递给 Multica 的 webhook；
-2. 应答 Multica 对 "GitLab" 发起的少量 API 调用（`/api/v4/user` 等）。
+2. 应答 Multica 对 "GitLab" 发起的少量 API 调用（`/api/v4/user`、查 PR 增删行数的 `/api/graphql` 等）。
 
 它不连 Multica 的数据库，落库、关联和状态推进都由 Multica 自己完成。
 
@@ -22,7 +22,8 @@ Multica 不需要任何改动。
 | checks bar（CI 总体状态） | 支持 |
 | PR 合并后自动推进 issue 状态 | 支持 |
 | issue wakeup `--until-pr merged` / `checks_finished` | 支持 |
-| PR 增删行数、`merged_at`、wakeup `conflicts` 条件、失败 check 名称 | 不支持（Multica 的 GitLab 解析不读这些字段） |
+| PR 增删行数（`+x −y`） | 支持，需要 Multica ≥ 0.14.3 |
+| `merged_at`、wakeup `conflicts` 条件、失败 check 名称 | 不支持（Multica 的 GitLab 解析不读这些字段） |
 
 ## 安装
 
@@ -103,7 +104,7 @@ multica-cnb-adapter serve
 
 ## 接入步骤
 
-1. **CNB**：创建访问令牌，权限至少 `repo-pr:r`（读 PR、commit statuses 和用户头像）。适配器对 CNB 只读。
+1. **CNB**：创建访问令牌，权限至少 `repo-pr:r`（读 PR、变更文件、commit statuses 和用户头像）。适配器对 CNB 只读。
 2. **启动适配器**，监听一个 Multica 后端能访问、公网访问不到的地址。
 3. **Multica**：Settings → Code → 添加自建 GitLab 连接。实例 URL 填适配器地址（例如 `http://<内网地址>:8080`），token 填 `ADAPTER_GITLAB_TOKEN` 的值（没设置就随便填）。
 4. 把 Multica 生成的 webhook URL 和 secret 填进 `ADAPTER_MULTICA_WEBHOOK_URL` / `ADAPTER_MULTICA_WEBHOOK_SECRET`，重启适配器。
@@ -123,6 +124,7 @@ multica-cnb-adapter serve
 - **只在变化时投递**：PR 的 `updated_at`、状态、是否合并、是否草稿、标题、head sha 任一变化才发 MR 事件；CI 按 (head sha, 总体状态) 去重。
 - **投递失败自动重试**：Multica 拒收（非 2xx）或网络错误时不记录状态，下一轮重发。Multica 按 `updated_at` 去重，重发无害。
 - **未完成的 CI 跟到出结果**：CI 还在跑时 PR 就被合并、关闭或挤出列表页，适配器仍会继续读它的 CI，直到出结果或超过 `ADAPTER_CHECKS_WATCH_TIMEOUT`（从该 head 第一次看到未完成状态起算）。这个值要比最慢的流水线长。
+- **增删行数**：每次投递 MR 事件前，先读一次该 PR 的变更文件（CNB `/pulls/{number}/files`），把行数留在内存里。Multica 处理这条事件时会回调 `/api/graphql` 查行数，适配器直接用这份数据回答。读取失败不影响投递，Multica 那边只是不显示（同一个 head 已有的行数会保留）。Multica 只在连接配置了 token 时才回调，没设 `ADAPTER_GITLAB_TOKEN` 时连接 token 随便填一个即可。
 - **限流**：CNB 返回 429 时立即结束本轮，下一轮继续。
 
 ## HTTP 接口
@@ -132,6 +134,7 @@ multica-cnb-adapter serve
 | `GET /healthz` | 版本、仓库数、轮询间隔和上一轮统计（`errors` 为空即正常）；不含任何密钥 |
 | `POST /admin/poll` | 立即跑一轮。参数 `force=1`（忽略已记录状态，全部重发）、`dry_run=1`（只统计不投递、不写状态）。需要 `Authorization: Bearer $ADAPTER_ADMIN_TOKEN` |
 | `GET /api/v4/user`、`/api/v4/version`、`/api/v4/projects/{path}` | 给 Multica 调用的 GitLab 兼容接口；`projects` 只对 `ADAPTER_CNB_REPOS` 里的仓库返回 200 |
+| `POST /api/graphql` | 只回答 Multica 查 MR `diffStatsSummary`（增删行数、文件数）的查询，其他查询返回 GraphQL 错误 |
 
 ```bash
 curl -s localhost:8080/healthz

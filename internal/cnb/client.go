@@ -23,6 +23,7 @@ type API interface {
 	ListPulls(ctx context.Context, repo string, pageSize int) ([]json.RawMessage, error)
 	GetPull(ctx context.Context, repo string, number int64) (Pull, error)
 	CommitStatuses(ctx context.Context, repo string, number int64) (CommitStatuses, error)
+	PullFiles(ctx context.Context, repo string, number int64) ([]PullFile, error)
 	User(ctx context.Context, username string) (User, error)
 }
 
@@ -117,6 +118,13 @@ func (c *Client) GetPull(ctx context.Context, repo string, number int64) (Pull, 
 func (c *Client) CommitStatuses(ctx context.Context, repo string, number int64) (CommitStatuses, error) {
 	var s CommitStatuses
 	return s, c.get(ctx, fmt.Sprintf("/%s/-/pulls/%d/commit-statuses", escapeRepo(repo), number), &s)
+}
+
+// PullFiles returns every changed file of the PR with its line counts. CNB
+// does not paginate this endpoint.
+func (c *Client) PullFiles(ctx context.Context, repo string, number int64) ([]PullFile, error) {
+	var files []PullFile
+	return files, c.get(ctx, fmt.Sprintf("/%s/-/pulls/%d/files", escapeRepo(repo), number), &files)
 }
 
 // User returns a CNB user profile; the pull endpoints omit the avatar.

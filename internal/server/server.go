@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 type Poller interface {
 	RunOnce(ctx context.Context, opts poller.Options) poller.Stats
 	Last() *poller.Stats
+	DiffStats(repo string, number int64) (poller.DiffStats, bool)
 }
 
 // Server holds the handler's dependencies.
@@ -48,6 +50,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/v4/user", s.gitlabAuth(http.HandlerFunc(s.user)))
 	mux.Handle("GET /api/v4/version", s.gitlabAuth(http.HandlerFunc(s.version)))
 	mux.Handle("GET /api/v4/projects/{project...}", s.gitlabAuth(http.HandlerFunc(s.project)))
+	mux.Handle("POST /api/graphql", s.gitlabAuth(http.HandlerFunc(s.graphql)))
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"message": "404 Not Found"})
 	})
@@ -126,6 +129,68 @@ func (s *Server) project(w http.ResponseWriter, r *http.Request) {
 		"path_with_namespace": path,
 		"web_url":             s.Config.CNBWebURL + "/" + path,
 	})
+}
+
+// graphql answers the one GitLab GraphQL query Multica sends:
+//
+//	project(fullPath: $path) { mergeRequest(iid: $iid) { diffStatsSummary { additions deletions fileCount } } }
+//
+// An unwatched repository reads as a missing project and a PR without
+// recorded counts as a missing summary, which is what GitLab answers for
+// things the token cannot see; Multica then keeps the counts it has. Any
+// other query is a GraphQL error.
+func (s *Server) graphql(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Query     string         `json:"query"`
+		Variables map[string]any `json:"variables"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"errors": []map[string]string{{"message": "invalid request body"}}})
+		return
+	}
+	if !strings.Contains(req.Query, "diffStatsSummary") {
+		writeJSON(w, http.StatusOK, map[string]any{"errors": []map[string]string{{"message": "only mergeRequest.diffStatsSummary is supported"}}})
+		return
+	}
+	path, _ := req.Variables["path"].(string)
+	iid, ok := graphqlInt(req.Variables["iid"])
+	if path == "" || !ok {
+		writeJSON(w, http.StatusOK, map[string]any{"errors": []map[string]string{{"message": "variables path and iid are required"}}})
+		return
+	}
+	data := func(project any) {
+		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"project": project}})
+	}
+	if !slices.ContainsFunc(s.Config.Repos, func(repo string) bool { return strings.EqualFold(repo, path) }) {
+		data(nil)
+		return
+	}
+	var summary any
+	if st, ok := s.Poller.DiffStats(path, iid); ok {
+		summary = map[string]int64{"additions": st.Additions, "deletions": st.Deletions, "fileCount": st.Files}
+	}
+	data(map[string]any{"mergeRequest": map[string]any{"diffStatsSummary": summary}})
+}
+
+// graphqlInt reads a GraphQL String or Int variable as a positive integer.
+func graphqlInt(v any) (int64, bool) {
+	var n int64
+	switch t := v.(type) {
+	case string:
+		parsed, err := strconv.ParseInt(t, 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		n = parsed
+	case float64:
+		n = int64(t)
+		if float64(n) != t {
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	return n, n > 0
 }
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
