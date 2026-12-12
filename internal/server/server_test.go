@@ -1,12 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -14,7 +16,10 @@ import (
 	"github.com/wusongbuaa/multica-cnb-adapter/internal/poller"
 )
 
-type fakePoller struct{ opts []poller.Options }
+type fakePoller struct {
+	opts []poller.Options
+	diff map[string]poller.DiffStats
+}
 
 func (f *fakePoller) RunOnce(_ context.Context, o poller.Options) poller.Stats {
 	f.opts = append(f.opts, o)
@@ -22,6 +27,11 @@ func (f *fakePoller) RunOnce(_ context.Context, o poller.Options) poller.Stats {
 }
 
 func (f *fakePoller) Last() *poller.Stats { return nil }
+
+func (f *fakePoller) DiffStats(repo string, number int64) (poller.DiffStats, bool) {
+	s, ok := f.diff[strings.ToLower(repo)+"#"+strconv.FormatInt(number, 10)]
+	return s, ok
+}
 
 func newServer(mutate func(*config.Config)) (*httptest.Server, *fakePoller) {
 	cfg := config.Config{
@@ -136,5 +146,72 @@ func TestUnknownPathsAreAGitLabShaped404(t *testing.T) {
 	code, body, _ := do(t, "GET", srv.URL+"/api/v4/groups", nil)
 	if code != 404 || body["message"] != "404 Not Found" {
 		t.Fatalf("%d %v", code, body)
+	}
+}
+
+// Multica's request, as gitlabProvider.PullRequestStats builds it.
+const statsQuery = `query($path: ID!, $iid: String!) {
+  project(fullPath: $path) { mergeRequest(iid: $iid) { diffStatsSummary { additions deletions fileCount } } }
+}`
+
+func graphql(t *testing.T, url, token string, body any) (int, string) {
+	t.Helper()
+	raw, _ := json.Marshal(body)
+	req, _ := http.NewRequest("POST", url+"/api/graphql", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	out, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, strings.TrimSpace(string(out))
+}
+
+func statsRequest(path string, iid any) map[string]any {
+	return map[string]any{"query": statsQuery, "variables": map[string]any{"path": path, "iid": iid}}
+}
+
+func TestGraphQLAnswersDiffStatsSummary(t *testing.T) {
+	srv, fp := newServer(func(c *config.Config) { c.GitLabToken = "glpat" })
+	defer srv.Close()
+	fp.diff = map[string]poller.DiffStats{"org/group/repo#42": {Additions: 26, Deletions: 2, Files: 3}}
+
+	if code, _ := graphql(t, srv.URL, "wrong", statsRequest("org/group/Repo", "42")); code != 401 {
+		t.Fatalf("wrong token: %d", code)
+	}
+	cases := []struct {
+		name, path string
+		iid        any
+		want       string
+	}{
+		{"recorded", "org/group/Repo", "42", `{"data":{"project":{"mergeRequest":{"diffStatsSummary":{"additions":26,"deletions":2,"fileCount":3}}}}}`},
+		{"numeric iid", "org/group/Repo", 42, `{"data":{"project":{"mergeRequest":{"diffStatsSummary":{"additions":26,"deletions":2,"fileCount":3}}}}}`},
+		{"not recorded", "org/group/Repo", "7", `{"data":{"project":{"mergeRequest":{"diffStatsSummary":null}}}}`},
+		{"unwatched repo", "org/other", "42", `{"data":{"project":null}}`},
+	}
+	for _, tc := range cases {
+		code, body := graphql(t, srv.URL, "glpat", statsRequest(tc.path, tc.iid))
+		if code != 200 || body != tc.want {
+			t.Errorf("%s: %d %s", tc.name, code, body)
+		}
+	}
+}
+
+func TestGraphQLRejectsOtherQueries(t *testing.T) {
+	srv, _ := newServer(nil)
+	defer srv.Close()
+	for name, req := range map[string]any{
+		"other query": map[string]any{"query": "{ currentUser { username } }"},
+		"no iid":      statsRequest("org/group/Repo", nil),
+		"bad iid":     statsRequest("org/group/Repo", "abc"),
+	} {
+		code, body := graphql(t, srv.URL, "", req)
+		if code != 200 || !strings.Contains(body, `"errors"`) || strings.Contains(body, `"data"`) {
+			t.Errorf("%s: %d %s", name, code, body)
+		}
 	}
 }

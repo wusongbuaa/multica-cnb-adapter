@@ -74,6 +74,8 @@ type Poller struct {
 
 	lastMu sync.Mutex
 	last   *Stats
+
+	diff diffStore
 }
 
 // Init loads the state file. An unreadable or foreign state file is an
@@ -275,6 +277,7 @@ func (c *cycle) deliverMR(repo, key string, pr cnb.Pull) bool {
 		return false
 	}
 	pr.Body = detail.Body
+	c.readDiffStats(repo, key, number)
 
 	// The avatar is cosmetic: a failed lookup sends the event without it.
 	if pr.Author != nil && pr.Author.Username != "" {
@@ -302,6 +305,24 @@ func (c *cycle) deliverMR(repo, key string, pr cnb.Pull) bool {
 	c.stats.MREvents++
 	c.p.Log.Info("delivered merge request", "pr", key, "state", pr.State, "merged", pr.IsMerged)
 	return true
+}
+
+// readDiffStats reads the PR's change counts for Multica's lookup, which
+// arrives while the hook is being delivered. The counts are cosmetic: a failed
+// read sends the hook anyway, and the lookup then answers "not available", so
+// Multica keeps the counts it stored for the same head.
+func (c *cycle) readDiffStats(repo, key string, number int64) {
+	files, err := c.p.CNB.PullFiles(c.ctx, repo, number)
+	if err != nil {
+		c.p.diff.forget(repo, number)
+		if cnb.IsRateLimited(err) {
+			c.cnbErr(key+" files", err)
+		} else {
+			c.p.Log.Warn("change counts lookup failed; the hook is sent without them", "pr", key, "err", err)
+		}
+		return
+	}
+	c.p.diff.set(repo, number, sumFiles(files))
 }
 
 // pollChecks reads the PR's checks and delivers a Pipeline Hook when the

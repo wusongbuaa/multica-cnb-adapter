@@ -76,3 +76,23 @@ func TestMalformedFieldsDoNotFailThePull(t *testing.T) {
 		t.Fatalf("got %+v", p)
 	}
 }
+
+func TestPullFilesReadsTheLineCounts(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.EscapedPath()
+		_, _ = w.Write([]byte(`[{"filename":"a.go","status":"modify","additions":3,"deletions":"1","patch":"@@"},{"filename":"b","additions":null}]`))
+	}))
+	defer srv.Close()
+
+	files, err := NewClient(srv.URL, "tok").PullFiles(context.Background(), "org/repo", 7)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("files=%v err=%v", files, err)
+	}
+	if gotPath != "/org/repo/-/pulls/7/files" {
+		t.Errorf("path = %s", gotPath)
+	}
+	if files[0].Additions.Or(-1) != 3 || files[0].Deletions.Or(-1) != 1 || files[1].Additions.Valid {
+		t.Errorf("counts: %+v", files)
+	}
+}
