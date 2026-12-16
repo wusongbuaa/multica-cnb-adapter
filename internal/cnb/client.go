@@ -132,3 +132,19 @@ func (c *Client) User(ctx context.Context, username string) (User, error) {
 	var u User
 	return u, c.get(ctx, "/users/"+url.PathEscape(username), &u)
 }
+
+// RepoPath returns the repository path in a clone or web URL on the CNB
+// instance at webURL, e.g. https://cnb.cool/org/repo.git → org/repo. It
+// reports false for any other host.
+func RepoPath(webURL, raw string) (string, bool) {
+	base, err := url.Parse(webURL)
+	if err != nil {
+		return "", false
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !strings.EqualFold(u.Host, base.Host) {
+		return "", false
+	}
+	path := strings.TrimSuffix(strings.Trim(u.Path, "/"), ".git")
+	return path, strings.Contains(path, "/")
+}

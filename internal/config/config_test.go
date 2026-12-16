@@ -43,10 +43,28 @@ func TestEveryMissingRequiredVariableIsReportedAtOnce(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error")
 	}
-	for _, key := range []string{"ADAPTER_MULTICA_WEBHOOK_URL", "ADAPTER_MULTICA_WEBHOOK_SECRET", "ADAPTER_CNB_TOKEN", "ADAPTER_CNB_REPOS"} {
+	for _, key := range []string{"ADAPTER_MULTICA_WEBHOOK_URL", "ADAPTER_MULTICA_WEBHOOK_SECRET", "ADAPTER_CNB_TOKEN", "ADAPTER_CNB_REPOS", "ADAPTER_MULTICA_TOKEN"} {
 		if !strings.Contains(err.Error(), key) {
 			t.Errorf("error does not name %s: %v", key, err)
 		}
+	}
+}
+
+func TestTheRepositoryListCanComeFromMultica(t *testing.T) {
+	env := minimal()
+	delete(env, "ADAPTER_CNB_REPOS")
+	env["ADAPTER_MULTICA_TOKEN"] = "mul_x"
+	if _, err := FromEnv(envOf(env)); err == nil || !strings.Contains(err.Error(), "ADAPTER_MULTICA_WORKSPACE_ID") {
+		t.Fatalf("a token without a workspace: %v", err)
+	}
+	env["ADAPTER_MULTICA_WORKSPACE_ID"] = "ws"
+	cfg, err := FromEnv(envOf(env))
+	if err != nil || len(cfg.Repos) != 0 || cfg.MulticaAPIURL != "https://multica.example.com" {
+		t.Fatalf("%v %+v", err, cfg)
+	}
+	env["ADAPTER_MULTICA_API_URL"] = "http://backend:8080/"
+	if cfg, _ = FromEnv(envOf(env)); cfg.MulticaAPIURL != "http://backend:8080" {
+		t.Fatalf("api url = %q", cfg.MulticaAPIURL)
 	}
 }
 

@@ -80,6 +80,41 @@ func TestCheckReportsBothSides(t *testing.T) {
 	}
 }
 
+func TestCheckReadsTheRepositoryListFromMultica(t *testing.T) {
+	cnbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`[]`)) }))
+	defer cnbSrv.Close()
+	repos := `[{"url":"https://cnb.cool/org/b"},{"url":"https://github.com/org/x"},{"url":"https://cnb.cool/org/a.git"}]`
+	multicaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/workspaces/ws" {
+			_, _ = w.Write([]byte(`{"repos":` + repos + `}`))
+		}
+	}))
+	defer multicaSrv.Close()
+	t.Setenv("ADAPTER_HOME", t.TempDir())
+	t.Setenv("ADAPTER_MULTICA_WEBHOOK_URL", multicaSrv.URL+"/api/webhooks/vcs/x")
+	t.Setenv("ADAPTER_MULTICA_WEBHOOK_SECRET", "s")
+	t.Setenv("ADAPTER_MULTICA_TOKEN", "mul_x")
+	t.Setenv("ADAPTER_MULTICA_WORKSPACE_ID", "ws")
+	t.Setenv("ADAPTER_CNB_TOKEN", "tok")
+	t.Setenv("ADAPTER_CNB_API_URL", cnbSrv.URL)
+
+	var out, errOut bytes.Buffer
+	if code := run([]string{"check"}, &out, &errOut); code != 0 {
+		t.Fatalf("code %d:\n%s%s", code, out.String(), errOut.String())
+	}
+	for _, want := range []string{"2 CNB repositories", "✓ CNB org/a:", "✓ CNB org/b:"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+
+	repos = `[]` // what a guest's token sees
+	out.Reset()
+	if code := run([]string{"check"}, &out, &errOut); code != 1 || !strings.Contains(out.String(), "✗ Multica repository list") {
+		t.Fatalf("code %d:\n%s", code, out.String())
+	}
+}
+
 func TestInitCreatesAPrivateEnvFileAndNeverOverwritesIt(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "adapter-home")
 	t.Setenv("ADAPTER_HOME", home)

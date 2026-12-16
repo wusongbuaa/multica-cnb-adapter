@@ -96,6 +96,7 @@ type Pull struct {
 	Repo           *Repo  `json:"repo"`
 	CreatedAt      string `json:"created_at"`
 	UpdatedAt      string `json:"updated_at"`
+	ClosedAt       string `json:"closed_at"` // set for merged PRs too
 	LastActedAt    string `json:"last_acted_at"`
 	IsWIP          bool   `json:"is_wip"`
 	IsMerged       bool   `json:"is_merged"`

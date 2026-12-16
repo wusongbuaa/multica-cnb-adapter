@@ -21,6 +21,8 @@ type fakePoller struct {
 	diff map[string]poller.DiffStats
 }
 
+func (f *fakePoller) Watched() []string { return []string{"org/group/Repo"} }
+
 func (f *fakePoller) RunOnce(_ context.Context, o poller.Options) poller.Stats {
 	f.opts = append(f.opts, o)
 	return poller.Stats{MREvents: 3, Errors: []string{}}

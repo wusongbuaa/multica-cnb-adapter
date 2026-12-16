@@ -96,3 +96,18 @@ func TestPullFilesReadsTheLineCounts(t *testing.T) {
 		t.Errorf("counts: %+v", files)
 	}
 }
+
+func TestRepoPath(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://cnb.cool/org/group/Repo":     "org/group/Repo",
+		"https://CNB.cool/org/repo.git/":      "org/repo",
+		"https://github.com/org/repo.git":     "",
+		"https://cnb.cool.example.com/org/re": "",
+		"git@cnb.cool:org/repo.git":           "",
+		"https://cnb.cool/org":                "",
+	} {
+		if got, ok := RepoPath("https://cnb.cool", raw); ok != (want != "") || (ok && got != want) {
+			t.Errorf("RepoPath(%q) = %q, %v", raw, got, ok)
+		}
+	}
+}

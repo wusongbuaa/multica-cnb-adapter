@@ -45,7 +45,7 @@ func signatureOf(p cnb.Pull) Signature {
 // copy of the map.
 type Entry struct {
 	// Sig is the signature of the last Merge Request Hook Multica accepted
-	// (or of the cold-start observation).
+	// (or of the observation of one closed before its repository was watched).
 	Sig *Signature `json:"sig,omitempty"`
 	// Checks and ChecksSHA are the last overall check state delivered, and
 	// the head it was delivered for. Multica keeps one status per commit, so
@@ -63,14 +63,23 @@ func (e Entry) empty() bool { return e == Entry{} }
 type State struct {
 	Version int              `json:"version"`
 	PRs     map[string]Entry `json:"prs"`
+	// Repos is when each watched repository was first polled. A pull request
+	// closed before that is history: see cycle.history. The keys are also the
+	// list to fall back on when Multica cannot be asked after a restart.
+	Repos map[string]time.Time `json:"repos,omitempty"`
 }
 
-func newState() State { return State{Version: stateVersion, PRs: map[string]Entry{}} }
+func newState() State {
+	return State{Version: stateVersion, PRs: map[string]Entry{}, Repos: map[string]time.Time{}}
+}
 
 func (s State) clone() State {
 	c := newState()
 	for k, v := range s.PRs {
 		c.PRs[k] = v
+	}
+	for k, v := range s.Repos {
+		c.Repos[k] = v
 	}
 	return c
 }
@@ -95,12 +104,14 @@ func LoadState(path string) (State, error) {
 	if s.PRs == nil {
 		s.PRs = map[string]Entry{}
 	}
+	if s.Repos == nil {
+		s.Repos = map[string]time.Time{}
+	}
 	return s, nil
 }
 
 // SaveState writes the state atomically: temp file, fsync, rename. Without
-// the fsync a power loss can leave an empty file, which would read as a cold
-// start.
+// the fsync a power loss can leave an empty file.
 func SaveState(path string, s State) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
