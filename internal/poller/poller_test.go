@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -153,7 +154,7 @@ func rawPull(p cnb.Pull) map[string]any {
 	m := map[string]any{
 		"number": jsonInt(p.Number.Value), "state": p.State, "mergeable_state": p.MergeableState,
 		"title": p.Title, "body": p.Body, "head": ref(p.Head), "base": ref(p.Base), "repo": repoBlock(p.Repo),
-		"created_at": p.CreatedAt, "updated_at": p.UpdatedAt, "is_wip": p.IsWIP, "is_merged": p.IsMerged,
+		"created_at": p.CreatedAt, "updated_at": p.UpdatedAt, "closed_at": p.ClosedAt, "is_wip": p.IsWIP, "is_merged": p.IsMerged,
 	}
 	if p.Author != nil {
 		m["author"] = map[string]any{"username": p.Author.Username, "nickname": p.Author.Nickname}
@@ -220,21 +221,112 @@ func (h *harness) entry() Entry { return h.p.state.PRs[repo+"#550"] }
 
 // ---- tests -----------------------------------------------------------------
 
-func TestColdStartRecordsAndDeliversNothing(t *testing.T) {
+func TestTheFirstPollDeliversOpenPRsAndOnlyRecordsFinishedOnes(t *testing.T) {
 	h := newHarness(t, 0)
-	h.cnb.setPulls(repo, openPull(t))
+	h.now = time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	open := openPull(t)
+	open.Number.Value = 551
+	h.cnb.setPulls(repo, open, mergedPull(t))
 	st := h.cycle()
-	if !st.Cold || len(h.sender.sent) != 0 {
-		t.Fatalf("cold=%v sent=%v", st.Cold, h.sender.events())
+	if st.PRs != 2 || st.MREvents != 1 || st.PipelineEvents != 1 {
+		t.Fatalf("stats: %+v", st)
 	}
-	if e := h.entry(); e.Sig == nil || e.Checks != "success" {
-		t.Fatalf("entry not recorded: %+v", e)
+	if mr := h.sender.sent[0].payload.(gitlab.MergeRequestEvent); mr.ObjectAttributes.IID != 551 {
+		t.Fatalf("delivered %d", mr.ObjectAttributes.IID)
+	}
+	if h.entry().Sig == nil || h.cnb.called("checks:550") {
+		t.Fatalf("the merged PR should only be recorded: %+v %v", h.entry(), h.cnb.calls)
 	}
 	if _, err := os.Stat(h.p.StatePath); err != nil {
 		t.Fatalf("state not saved: %v", err)
 	}
-	if st := h.cycle(); st.Cold || len(h.sender.sent) != 0 {
-		t.Fatalf("an unchanged warm cycle must send nothing: %v", h.sender.events())
+	if h.cycle(); len(h.sender.sent) != 0 {
+		t.Fatalf("an unchanged cycle must send nothing: %v", h.sender.events())
+	}
+}
+
+func TestAnUnseenPRIsHistoryOnlyIfItClosedBeforeItsRepoWasWatched(t *testing.T) {
+	h := newHarness(t, 0)
+	h.cnb.setPulls(repo)
+	h.cycle()
+	// Comments move updated_at long after the merge and bring old PRs back
+	// onto the list page.
+	old, fresh := mergedPull(t), mergedPull(t)
+	old.ClosedAt, old.UpdatedAt = "2025-12-31T23:59:59Z", "2026-01-02T00:00:00Z"
+	fresh.Number.Value = 551
+	fresh.ClosedAt, fresh.UpdatedAt = "2026-01-01T00:00:01Z", "2026-01-02T00:00:00Z"
+	h.cnb.setPulls(repo, old, fresh)
+	if st := h.cycle(); st.MREvents != 1 {
+		t.Fatalf("stats: %+v", st)
+	}
+	if mr := h.sender.sent[0].payload.(gitlab.MergeRequestEvent); mr.ObjectAttributes.IID != 551 {
+		t.Fatalf("delivered %d", mr.ObjectAttributes.IID)
+	}
+}
+
+func TestAStateFileWithoutReposMissesNothingAcrossTheUpgrade(t *testing.T) {
+	path := filepath.Join(t.TempDir(), StateFileName)
+	old := `{"version":1,"prs":{"` + repo + `#1":{"sig":{"updated_at":"2026-01-01T00:00:00Z","state":"open","is_merged":false,"is_wip":false,"title":"t","head_sha":"s"}}}}`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, 0)
+	h.p.StatePath = path
+	if err := h.p.Init(); err != nil {
+		t.Fatal(err)
+	}
+	h.now = time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	// Opened and merged while the adapter was down for the upgrade.
+	pr := mergedPull(t)
+	pr.ClosedAt, pr.UpdatedAt = "2026-01-01T00:30:00Z", "2026-01-01T00:30:00Z"
+	h.cnb.setPulls(repo, pr)
+	if st := h.cycle(); st.MREvents != 1 {
+		t.Fatalf("stats: %+v", st)
+	}
+}
+
+func TestTheRepositoryListIsFollowed(t *testing.T) {
+	h := newHarness(t, 0)
+	list, listErr := []string{repo}, error(nil)
+	h.p.Repos = nil
+	h.p.ListRepos = func(context.Context) ([]string, error) { return list, listErr }
+	h.cnb.setPulls(repo, openPull(t))
+	if st := h.cycle(); st.Repos != 1 || st.MREvents != 1 {
+		t.Fatalf("stats: %+v", st)
+	}
+
+	// A repository added in Multica is picked up by the next cycle, and is
+	// already watched while its PRs are delivered: Multica asks back then.
+	other := openPull(t)
+	other.Number.Value = 7
+	h.cnb.setPulls("org/new", other)
+	list = []string{repo, "org/new"}
+	var during []string
+	h.sender.during = func(string) { during = h.p.Watched() }
+	if st := h.cycle(); st.Repos != 2 || st.MREvents != 1 || !slices.Equal(during, list) {
+		t.Fatalf("stats: %+v, watched during delivery: %v", st, during)
+	}
+
+	// Multica down: the cycle goes on with the list it had, also after a
+	// restart.
+	listErr = errors.New("HTTP 502")
+	if st := h.cycle(); st.Repos != 2 || len(st.Errors) != 1 {
+		t.Fatalf("stats: %+v", st)
+	}
+	if err := h.p.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if st := h.cycle(); st.Repos != 2 || st.MREvents != 0 {
+		t.Fatalf("after a restart: %+v", st)
+	}
+
+	// A removed one is left alone and starts over when it comes back.
+	list, listErr = []string{repo}, nil
+	if h.cycle(); h.cnb.called("list:org/new") {
+		t.Fatal("a removed repository is still polled")
+	}
+	if _, ok := h.p.state.Repos["org/new"]; ok {
+		t.Fatal("a removed repository keeps its start time")
 	}
 }
 
@@ -444,12 +536,15 @@ func TestADryRunCountsWithoutSendingOrSaving(t *testing.T) {
 	}
 }
 
-func TestForceOnAnEmptyStateBackfills(t *testing.T) {
+func TestForceDeliversHistoryWhateverTheStateSays(t *testing.T) {
 	h := newHarness(t, 0)
-	h.cnb.setPulls(repo, openPull(t))
-	st := h.cycle(Options{Force: true})
-	if st.Cold || st.MREvents != 1 || st.PipelineEvents != 1 {
-		t.Fatalf("stats: %+v", st)
+	h.now = time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	h.cnb.setPulls(repo, mergedPull(t))
+	h.cycle()
+	for range 2 {
+		if st := h.cycle(Options{Force: true}); st.MREvents != 1 || st.PipelineEvents != 1 {
+			t.Fatalf("stats: %+v", st)
+		}
 	}
 }
 
@@ -545,16 +640,9 @@ func TestARateLimitedChangeCountsReadStillDeliversTheHook(t *testing.T) {
 	}
 }
 
-func TestColdAndDryRunCyclesReadNoChangeCounts(t *testing.T) {
+func TestADryRunReadsNoChangeCounts(t *testing.T) {
 	h := newHarness(t, 0)
 	h.cnb.setPulls(repo, openPull(t))
-	h.cycle()
-	if h.cnb.called("files:") {
-		t.Fatal("cold cycle read change counts")
-	}
-	pr := openPull(t)
-	pr.UpdatedAt = "2030-01-01T00:00:00Z"
-	h.cnb.setPulls(repo, pr)
 	h.cycle(Options{DryRun: true})
 	if h.cnb.called("files:") {
 		t.Fatal("dry run read change counts")

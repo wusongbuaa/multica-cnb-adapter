@@ -32,6 +32,7 @@ import (
 type Poller interface {
 	RunOnce(ctx context.Context, opts poller.Options) poller.Stats
 	Last() *poller.Stats
+	Watched() []string
 	DiffStats(repo string, number int64) (poller.DiffStats, bool)
 }
 
@@ -119,7 +120,7 @@ func (s *Server) version(w http.ResponseWriter, _ *http.Request) {
 // owner/name from an event this adapter sent, which carries CNB's casing.
 func (s *Server) project(w http.ResponseWriter, r *http.Request) {
 	path := strings.Trim(r.PathValue("project"), "/")
-	if !slices.Contains(s.Config.Repos, path) {
+	if !slices.Contains(s.Poller.Watched(), path) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"message": "404 Project Not Found"})
 		return
 	}
@@ -161,7 +162,7 @@ func (s *Server) graphql(w http.ResponseWriter, r *http.Request) {
 	data := func(project any) {
 		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"project": project}})
 	}
-	if !slices.ContainsFunc(s.Config.Repos, func(repo string) bool { return strings.EqualFold(repo, path) }) {
+	if !slices.ContainsFunc(s.Poller.Watched(), func(repo string) bool { return strings.EqualFold(repo, path) }) {
 		data(nil)
 		return
 	}
@@ -194,10 +195,15 @@ func graphqlInt(v any) (int64, bool) {
 }
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
+	source := "multica"
+	if len(s.Config.Repos) > 0 {
+		source = "ADAPTER_CNB_REPOS"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,
 		"version":       version.Version,
-		"repos":         len(s.Config.Repos),
+		"repos":         len(s.Poller.Watched()),
+		"repo_source":   source,
 		"poll_interval": s.Config.PollInterval.String(),
 		"last_poll":     s.Poller.Last(),
 	})

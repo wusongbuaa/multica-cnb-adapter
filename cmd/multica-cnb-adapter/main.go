@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
@@ -96,6 +97,33 @@ func newLogger(cfg config.Config, w io.Writer) *slog.Logger {
 	return slog.New(slog.NewTextHandler(w, opts))
 }
 
+// repoLister returns the CNB repositories in Multica's repository list, or nil
+// when the configuration names them itself.
+func repoLister(cfg config.Config, log *slog.Logger) func(context.Context) ([]string, error) {
+	if len(cfg.Repos) > 0 {
+		return nil
+	}
+	ws := multica.NewWorkspace(cfg.MulticaAPIURL, cfg.MulticaWorkspaceID, cfg.MulticaToken, log)
+	return func(ctx context.Context) ([]string, error) {
+		urls, err := ws.RepoURLs(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var repos []string
+		for _, u := range urls {
+			if repo, ok := cnb.RepoPath(cfg.CNBWebURL, u); ok && !slices.Contains(repos, repo) {
+				repos = append(repos, repo)
+			}
+		}
+		if len(repos) == 0 {
+			// Also what a guest's token sees, so it is not taken as "watch nothing".
+			return nil, fmt.Errorf("the Multica workspace lists no repository on %s", cfg.CNBWebURL)
+		}
+		slices.Sort(repos)
+		return repos, nil
+	}
+}
+
 func serve(args []string, stderr io.Writer) int {
 	cfg, ok := loadConfig("serve", args, stderr)
 	if !ok {
@@ -117,12 +145,13 @@ func serve(args []string, stderr io.Writer) int {
 		Sender:      multica.NewClient(cfg.MulticaWebhookURL, cfg.MulticaWebhookSecret),
 		Log:         log,
 		Repos:       cfg.Repos,
+		ListRepos:   repoLister(cfg, log),
 		PageSize:    cfg.PageSize,
 		ChecksWatch: cfg.ChecksWatch,
 		StatePath:   filepath.Join(cfg.Home, poller.StateFileName),
 	}
 	if err := p.Init(); err != nil {
-		log.Error("cannot load state; move the file aside to start fresh (the first cycle is then silent)", "err", err)
+		log.Error("cannot load state; move the file aside to start fresh", "err", err)
 		return 1
 	}
 
@@ -140,7 +169,7 @@ func serve(args []string, stderr io.Writer) int {
 		return 1
 	}
 	log.Info("multica-cnb-adapter started", "version", version.Version, "listen", ln.Addr().String(),
-		"repos", cfg.Repos, "poll_interval", cfg.PollInterval.String(), "checks_watch", cfg.ChecksWatch.String(),
+		"repos", p.Watched(), "poll_interval", cfg.PollInterval.String(), "checks_watch", cfg.ChecksWatch.String(),
 		"env_file", cfg.EnvFile, "state", p.StatePath)
 
 	go p.Run(ctx, cfg.PollInterval)
@@ -162,9 +191,9 @@ func serve(args []string, stderr io.Writer) int {
 	return 0
 }
 
-// check validates configuration and both outbound credentials without
-// changing anything: it lists one page of PRs per repository and sends
-// Multica an event type it acknowledges and ignores.
+// check validates configuration and the outbound credentials without
+// delivering anything: it reads the repository list, lists one page of PRs per
+// repository and sends Multica an event type it acknowledges and ignores.
 func check(args []string, stdout, stderr io.Writer) int {
 	cfg, ok := loadConfig("check", args, stderr)
 	if !ok {
@@ -174,8 +203,19 @@ func check(args []string, stdout, stderr io.Writer) int {
 	defer cancel()
 	failed := false
 
+	repos := cfg.Repos
+	if list := repoLister(cfg, newLogger(cfg, stderr)); list != nil {
+		var err error
+		if repos, err = list(ctx); err != nil {
+			failed = true
+			fmt.Fprintf(stdout, "✗ Multica repository list: %v\n", err)
+		} else {
+			fmt.Fprintf(stdout, "✓ Multica repository list: %d CNB repositories\n", len(repos))
+		}
+	}
+
 	client := cnb.NewClient(cfg.CNBAPIURL, cfg.CNBToken)
-	for _, repo := range cfg.Repos {
+	for _, repo := range repos {
 		items, err := client.ListPulls(ctx, repo, 1)
 		if err != nil {
 			failed = true

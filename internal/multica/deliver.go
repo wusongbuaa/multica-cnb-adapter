@@ -1,4 +1,5 @@
-// Package multica delivers GitLab-shaped webhook events to Multica.
+// Package multica delivers GitLab-shaped webhook events to Multica and reads
+// the workspace's repository list from it.
 //
 // The adapter never touches Multica's database. Multica authenticates the
 // event by comparing X-Gitlab-Token with the connection's webhook secret and

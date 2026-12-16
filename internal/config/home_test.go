@@ -87,7 +87,7 @@ func TestListenAddrComesFromTheEnvironmentThenTheHomeEnvFile(t *testing.T) {
 }
 
 func TestTheTemplateNamesEveryRequiredVariable(t *testing.T) {
-	for _, key := range []string{"ADAPTER_MULTICA_WEBHOOK_URL=", "ADAPTER_MULTICA_WEBHOOK_SECRET=", "ADAPTER_CNB_TOKEN=", "ADAPTER_CNB_REPOS="} {
+	for _, key := range []string{"ADAPTER_MULTICA_WEBHOOK_URL=", "ADAPTER_MULTICA_WEBHOOK_SECRET=", "ADAPTER_CNB_TOKEN=", "ADAPTER_MULTICA_WORKSPACE_ID=", "ADAPTER_MULTICA_TOKEN="} {
 		if !strings.Contains(EnvTemplate, "\n"+key) {
 			t.Errorf("template lacks %s", key)
 		}

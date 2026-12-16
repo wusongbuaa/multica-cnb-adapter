@@ -46,11 +46,17 @@ type Config struct {
 
 	MulticaWebhookURL    string
 	MulticaWebhookSecret string
+	// MulticaAPIURL, MulticaToken and MulticaWorkspaceID read the workspace's
+	// repository list, which decides what is watched when Repos is empty.
+	MulticaAPIURL      string
+	MulticaToken       string
+	MulticaWorkspaceID string
 
 	CNBToken  string
 	CNBAPIURL string
 	CNBWebURL string
-	Repos     []string
+	// Repos, when set, is the fixed list of repositories to watch.
+	Repos []string
 
 	PollInterval time.Duration
 	PageSize     int
@@ -157,6 +163,9 @@ func FromEnv(env Env) (Config, error) {
 		ListenAddr:           get("ADAPTER_LISTEN_ADDR", DefaultListenAddr),
 		MulticaWebhookURL:    required("ADAPTER_MULTICA_WEBHOOK_URL", "the webhook URL shown when connecting a self-hosted GitLab in Multica"),
 		MulticaWebhookSecret: required("ADAPTER_MULTICA_WEBHOOK_SECRET", "the webhook secret shown next to that URL"),
+		MulticaAPIURL:        strings.TrimRight(get("ADAPTER_MULTICA_API_URL", ""), "/"),
+		MulticaToken:         get("ADAPTER_MULTICA_TOKEN", ""),
+		MulticaWorkspaceID:   get("ADAPTER_MULTICA_WORKSPACE_ID", ""),
 		CNBToken:             required("ADAPTER_CNB_TOKEN", "a CNB access token with repo-pr:r on every watched repository"),
 		CNBAPIURL:            strings.TrimRight(get("ADAPTER_CNB_API_URL", DefaultCNBAPIURL), "/"),
 		CNBWebURL:            strings.TrimRight(get("ADAPTER_CNB_WEB_URL", DefaultCNBWebURL), "/"),
@@ -174,12 +183,17 @@ func FromEnv(env Env) (Config, error) {
 			cfg.Repos = append(cfg.Repos, repo)
 		}
 	}
-	if len(cfg.Repos) == 0 {
-		errs = append(errs, errors.New("ADAPTER_CNB_REPOS is required: comma-separated CNB repository paths, e.g. my-org/my-repo"))
+	if len(cfg.Repos) == 0 && (cfg.MulticaToken == "" || cfg.MulticaWorkspaceID == "") {
+		errs = append(errs, errors.New("no repositories to watch: set ADAPTER_MULTICA_TOKEN and ADAPTER_MULTICA_WORKSPACE_ID to follow the workspace's repository list, or ADAPTER_CNB_REPOS for a fixed list, e.g. my-org/my-repo"))
+	}
+	if cfg.MulticaAPIURL == "" {
+		// The webhook URL is <API>/api/webhooks/vcs/<connection id>.
+		cfg.MulticaAPIURL, _, _ = strings.Cut(cfg.MulticaWebhookURL, "/api/webhooks/")
 	}
 
 	for key, raw := range map[string]string{
 		"ADAPTER_MULTICA_WEBHOOK_URL": cfg.MulticaWebhookURL,
+		"ADAPTER_MULTICA_API_URL":     cfg.MulticaAPIURL,
 		"ADAPTER_CNB_API_URL":         cfg.CNBAPIURL,
 		"ADAPTER_CNB_WEB_URL":         cfg.CNBWebURL,
 	} {

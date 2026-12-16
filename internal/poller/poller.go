@@ -5,10 +5,10 @@
 // with the remembered state, and delivers an event only when something
 // Multica cares about moved. Properties the design relies on:
 //
-//   - Cold start is silent. With no remembered state the first cycle records
-//     what it sees and delivers nothing; otherwise every historical PR would
-//     reach Multica at once and merged ones would move their issues. A
-//     backfill is an explicit, forced cycle.
+//   - History is silent. A PR that was merged or closed before its repository
+//     was first polled is recorded, not delivered; otherwise adding a
+//     repository would move the issues of its old PRs. Open PRs are delivered
+//     at first sight. A backfill is an explicit, forced cycle.
 //   - A rejected delivery is retried. State advances only when Multica
 //     answered 2xx. Multica's updated_at gate makes a repeated event harmless.
 //   - Unfinished checks are followed. A PR merged while CI runs, or pushed off
@@ -19,10 +19,13 @@
 package poller
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -37,7 +40,6 @@ import (
 type Stats struct {
 	StartedAt       time.Time `json:"started_at"`
 	DurationMS      int64     `json:"duration_ms"`
-	Cold            bool      `json:"cold"`
 	DryRun          bool      `json:"dry_run,omitempty"`
 	Repos           int       `json:"repos"`
 	PRs             int       `json:"prs"`
@@ -52,7 +54,8 @@ type Stats struct {
 
 // Options controls a manual cycle.
 type Options struct {
-	// Force treats an empty state as warm, which is how history is backfilled.
+	// Force delivers every listed PR whatever the state says, which is how
+	// history is backfilled.
 	Force bool
 	// DryRun counts what would be delivered without delivering or saving.
 	DryRun bool
@@ -60,10 +63,13 @@ type Options struct {
 
 // Poller owns the state file and runs cycles one at a time.
 type Poller struct {
-	CNB         cnb.API
-	Sender      multica.Sender
-	Log         *slog.Logger
+	CNB    cnb.API
+	Sender multica.Sender
+	Log    *slog.Logger
+	// Repos is a fixed list of repositories to watch. ListRepos, when set,
+	// is asked for the list before every cycle instead.
 	Repos       []string
+	ListRepos   func(ctx context.Context) ([]string, error)
 	PageSize    int
 	ChecksWatch time.Duration
 	StatePath   string
@@ -72,20 +78,25 @@ type Poller struct {
 	mu    sync.Mutex
 	state State
 
-	lastMu sync.Mutex
-	last   *Stats
+	lastMu  sync.Mutex
+	last    *Stats
+	watched []string
 
 	diff diffStore
 }
 
 // Init loads the state file. An unreadable or foreign state file is an
-// error: silently starting cold would hide it.
+// error: silently starting over would hide it.
 func (p *Poller) Init() error {
 	s, err := LoadState(p.StatePath)
 	if err != nil {
 		return err
 	}
 	p.state = s
+	p.watched = p.Repos
+	if p.ListRepos != nil {
+		p.watched = slices.Sorted(maps.Keys(s.Repos))
+	}
 	if p.Now == nil {
 		p.Now = time.Now
 	}
@@ -97,6 +108,34 @@ func (p *Poller) Last() *Stats {
 	p.lastMu.Lock()
 	defer p.lastMu.Unlock()
 	return p.last
+}
+
+// Watched returns the repositories the latest cycle watches.
+func (p *Poller) Watched() []string {
+	p.lastMu.Lock()
+	defer p.lastMu.Unlock()
+	return p.watched
+}
+
+// refreshRepos asks for the repository list. When that fails, the cycle goes
+// on with the list it had.
+func (c *cycle) refreshRepos() {
+	if c.p.ListRepos == nil {
+		return
+	}
+	repos, err := c.p.ListRepos(c.ctx)
+	if err != nil {
+		c.fail("repository list: %v (keeping the last one)", err)
+		return
+	}
+	before := c.p.Watched()
+	if slices.Equal(before, repos) {
+		return
+	}
+	c.p.Log.Info("watched repositories changed", "from", before, "to", repos)
+	c.p.lastMu.Lock()
+	c.p.watched = repos
+	c.p.lastMu.Unlock()
 }
 
 // Run polls every interval until ctx is done.
@@ -125,12 +164,11 @@ func (p *Poller) RunOnce(ctx context.Context, opts Options) Stats {
 		ctx:     ctx,
 		state:   state,
 		now:     p.Now(),
-		cold:    len(p.state.PRs) == 0 && !opts.Force,
+		force:   opts.Force,
 		dryRun:  opts.DryRun,
 		avatars: map[string]string{},
 		stats:   Stats{StartedAt: p.Now(), DryRun: opts.DryRun, Errors: []string{}},
 	}
-	c.stats.Cold = c.cold
 	c.run()
 
 	if !opts.DryRun {
@@ -142,7 +180,7 @@ func (p *Poller) RunOnce(ctx context.Context, opts Options) Stats {
 	c.stats.DurationMS = p.Now().Sub(c.stats.StartedAt).Milliseconds()
 
 	attrs := []any{
-		"cold", c.stats.Cold, "repos", c.stats.Repos, "prs", c.stats.PRs, "watched", c.stats.Watched,
+		"repos", c.stats.Repos, "prs", c.stats.PRs, "watched", c.stats.Watched,
 		"mr_events", c.stats.MREvents, "pipeline_events", c.stats.PipelineEvents,
 		"errors", len(c.stats.Errors), "duration_ms", c.stats.DurationMS,
 	}
@@ -169,7 +207,7 @@ type cycle struct {
 	ctx     context.Context
 	state   State
 	now     time.Time
-	cold    bool
+	force   bool
 	dryRun  bool
 	avatars map[string]string
 	stats   Stats
@@ -192,7 +230,11 @@ func (c *cycle) cnbErr(what string, err error) {
 }
 
 func (c *cycle) run() {
-	for _, repo := range c.p.Repos {
+	c.refreshRepos()
+	repos := c.p.Watched()
+	// A repository that comes back later starts over.
+	maps.DeleteFunc(c.state.Repos, func(repo string, _ time.Time) bool { return !slices.Contains(repos, repo) })
+	for _, repo := range repos {
 		if c.stats.RateLimited || c.ctx.Err() != nil {
 			return
 		}
@@ -202,6 +244,9 @@ func (c *cycle) run() {
 			continue
 		}
 		c.stats.Repos++
+		if _, ok := c.state.Repos[repo]; !ok {
+			c.state.Repos[repo] = c.firstPolled(repo)
+		}
 		listed := map[string]bool{}
 		for _, raw := range items {
 			if c.stats.RateLimited {
@@ -216,13 +261,42 @@ func (c *cycle) run() {
 			listed[key] = true
 			c.pollPR(repo, key, pr)
 		}
-		if !c.cold && !c.stats.RateLimited {
+		if !c.stats.RateLimited {
 			c.pollWatched(repo, listed)
 		}
 	}
 }
 
 func prKey(repo string, number int64) string { return fmt.Sprintf("%s#%d", repo, number) }
+
+// firstPolled is the time to record for a repository polled for the first
+// time: now, or the latest change known from a state file that did not keep
+// the time yet.
+func (c *cycle) firstPolled(repo string) time.Time {
+	var latest time.Time
+	for key, entry := range c.state.PRs {
+		if entry.Sig == nil || !strings.HasPrefix(key, repo+"#") {
+			continue
+		}
+		if t, err := time.Parse(time.RFC3339, entry.Sig.UpdatedAt); err == nil && t.After(latest) {
+			latest = t
+		}
+	}
+	if latest.IsZero() {
+		return c.now
+	}
+	return latest
+}
+
+// history reports whether a PR seen for the first time was merged or closed
+// before its repository was watched.
+func (c *cycle) history(repo string, pr cnb.Pull) bool {
+	if pr.State == "open" {
+		return false
+	}
+	closed, err := time.Parse(time.RFC3339, cmp.Or(pr.ClosedAt, pr.UpdatedAt))
+	return err == nil && closed.Before(c.state.Repos[repo])
+}
 
 func (c *cycle) watching(e Entry) bool {
 	if c.p.ChecksWatch <= 0 || !gitlab.ChecksUnfinished(e.Checks) {
@@ -234,21 +308,21 @@ func (c *cycle) watching(e Entry) bool {
 func (c *cycle) pollPR(repo, key string, pr cnb.Pull) {
 	entry := c.state.PRs[key]
 	sig := signatureOf(pr)
-	changed := entry.Sig == nil || *entry.Sig != sig
+	changed := c.force || entry.Sig == nil || *entry.Sig != sig
 	c.stats.PRs++
 
-	recorded := true
-	if changed && !c.cold {
-		recorded = c.deliverMR(repo, key, pr)
+	if !c.force && entry.Sig == nil && c.history(repo, pr) {
+		c.state.PRs[key] = Entry{Sig: &sig}
+		return
 	}
-	if recorded {
+	if !changed || c.deliverMR(repo, key, pr) {
 		entry.Sig = &sig
 	}
 
 	// Checks are read every cycle for an open PR (they move without the PR
 	// changing), once more for a PR that just changed, and while a closed or
 	// merged PR's checks are unfinished and under watch.
-	if pr.State == "open" || (changed && !c.cold) || (!c.cold && c.watching(entry)) {
+	if pr.State == "open" || changed || c.watching(entry) {
 		entry = c.pollChecks(repo, key, pr, entry)
 	}
 	if !entry.empty() {
@@ -342,21 +416,19 @@ func (c *cycle) pollChecks(repo, key string, pr cnb.Pull, entry Entry) Entry {
 		return entry
 	}
 	head := pr.Head.SHA
-	if checks.State == "" || (checks.State == entry.Checks && head == entry.ChecksSHA) {
+	if checks.State == "" || (!c.force && checks.State == entry.Checks && head == entry.ChecksSHA) {
 		return entry
 	}
-	if !c.cold {
-		if c.dryRun {
-			c.stats.WouldPipeEvents++
-			return entry
-		}
-		if err := c.p.Sender.Send(c.ctx, gitlab.PipelineHook, gitlab.Pipeline(pr, checks)); err != nil {
-			c.fail("deliver %s pipeline: %v", key, err)
-			return entry
-		}
-		c.stats.PipelineEvents++
-		c.p.Log.Info("delivered pipeline", "pr", key, "checks", checks.State, "sha", short(head))
+	if c.dryRun {
+		c.stats.WouldPipeEvents++
+		return entry
 	}
+	if err := c.p.Sender.Send(c.ctx, gitlab.PipelineHook, gitlab.Pipeline(pr, checks)); err != nil {
+		c.fail("deliver %s pipeline: %v", key, err)
+		return entry
+	}
+	c.stats.PipelineEvents++
+	c.p.Log.Info("delivered pipeline", "pr", key, "checks", checks.State, "sha", short(head))
 	if gitlab.ChecksUnfinished(checks.State) {
 		// The watch clock runs from the first unfinished state seen for this
 		// head; pending → running on the same head keeps it.
