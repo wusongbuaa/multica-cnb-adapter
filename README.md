@@ -160,9 +160,12 @@ multica-cnb-adapter serve
 ### 入库规则
 
 - **MR 事件**：Multica 拿 `updated_at` 和库里这条 PR 的记录比新旧。
-  - v0.17.1 起（含 0.18.0）：更新的覆盖；**时间戳相等的也覆盖**，打开到合并、改标题都生效；唯一被拒绝的是把已合并的 PR 改回未合并。更旧的丢弃。
-  - v0.17.0 及更早：相等或更新的覆盖，包括把已合并改回未合并；更旧的丢弃。
-- **CI 事件**：每个 commit 一条，时间戳不比库里的旧就覆盖。CI 在 PR 的 `updated_at` 没动时从运行中变为成功，后一条照样生效。
+  - v0.17.1 起（含 0.18.0），按时间戳分三种，“已合并改回未合并”只在时间戳相等时被拒：
+    - **更晚**：覆盖，内容不限，把已合并的 PR 改回未合并也会入库。
+    - **相等**：也覆盖，打开到合并、改标题都生效；唯独不把已合并的 PR 改回未合并。
+    - 更旧：丢弃。
+  - v0.17.0 及更早：相等或更新的都覆盖，包括把已合并改回未合并；更旧的丢弃。
+- **CI 事件**：每个 commit 一条，时间戳不比库里的旧就覆盖，没有时间戳的按到达时间入库。CI 在 PR 的 `updated_at` 没动时从运行中变为成功，后一条照样生效。
 - **合并推进**：Multica 在两种情况下重新判定 issue 状态：PR 与 issue 的关联变了（新关联上，或未合并的 PR 不再声明这个编号），或者这个 PR 刚变成已合并。判定规则是关联的 PR 全部已合并才推进，所以同一次合并的事件重发多少次都只推进一遍；两个 PR 关联同一个 issue 时，后合并的那个才推进。
 - **丢弃不通知**：被丢弃的事件 Multica 也回 202。适配器日志里的 `delivered` 只说明 Multica 收下了，不说明它采纳了。
 
@@ -175,7 +178,7 @@ multica-cnb-adapter serve
 | PR 关联 | 是 | 标题、分支名里的 issue 编号直接关联；描述里只有跟在 `Closes` / `Fixes` / `Resolves` 后面的编号才关联，只写编号不关联。关键字只负责关联 |
 | 合并推进 issue 状态 | 是 | 关联的 PR 全部合并后，issue 移到工作区 `pr_merge_status` 指定的状态，默认 Done，设为 `none` 则不动；单个 issue 上也能关掉。issue 已完成、已取消，或目标状态不在项目工作流里时不动 |
 | `--until-pr merged` | 是 | 任何一个关联的 PR 已合并就满足；注册时已经满足，下一次检查就触发 |
-| `--until-pr checks` | 是 | 按关联 PR **当前 head** 的 CI 状态判定：有失败就触发，全部通过也触发，还在跑或没有状态就继续等。它等的是新的结果：注册时已经出结果的 head 不算，要等新 head，或同一 head 重跑出不同结果 |
+| `--until-pr checks` | 是 | 按关联 PR **当前 head** 的 CI 状态判定：有失败就触发，全部通过也触发，还在跑或没有状态就继续等。它等的是新的结果：注册时已经出结果的 head 不算，要等新 head，或同一 head 重跑出不同结果；同一 head 重跑、结果相同的，不一定会再触发，见[已知限制](#已知限制) |
 | `--until-pr conflicts` | 否 | Multica 只对 GitHub PR 检测冲突。CNB 上的 PR 永远不满足，规则一直挂着，`last_error` 是 `Condition pending: Merge conflicts can only be detected on GitHub pull requests; …` |
 
 ### 重复与乱序
@@ -186,16 +189,20 @@ multica-cnb-adapter serve
 
 ### 已知限制
 
-- CI 跑得比 `ADAPTER_CHECKS_WATCH_TIMEOUT` 还久：适配器停止跟踪，最终结果不再投递，Multica 的 checks bar 停在最后投递的状态，`--until-pr checks` 也就一直等。把这个值调到比最慢的流水线长。
-- 同一个 head 重跑，结果不变（成功到成功）：适配器不投递，`--until-pr checks` 不会为它再触发一次。
-- PR 被挤出列表页之后，适配器改用 get-pull 读它，这个接口不带时间戳，这时发的 Pipeline Hook 也没有，Multica 就按到达时间入库。之后同一 head 再来一条带真实时间戳的事件（PR 又有改动，回到列表页），这条的 CNB 时间戳要比那次到达还早才会被丢弃，所以只有 Multica 主机的时钟快过 CNB 时才会发生。
-- 适配器照实投递 CNB 报告的状态，不拦“已合并又变回未合并”；v0.17.1 起 Multica 收下但不采纳。
+- CI 跑得比 `ADAPTER_CHECKS_WATCH_TIMEOUT` 还久，并且 PR 已经合并、关闭或者被挤出列表页：适配器停止跟踪，最终结果不再投递，Multica 的 checks bar 停在最后投递的状态，`--until-pr checks` 也就一直等。超时只管这类需要额外跟踪的 PR。留在列表页上的未合并 PR，CI 每轮都读，跑多久都跟到出结果。有这类长流水线时，把这个值调到比它长。
+- 同一个 head 重跑，结果不变（成功到成功）：`--until-pr checks` 会不会再触发，取决于中间状态有没有被看到。重跑出不同结果（比如失败）的不受影响，照常触发。
+  - 重跑在两轮轮询之间开始并结束：适配器按 (head, 结果) 去重，不投递，Multica 里没有新东西，不触发。
+  - 适配器赶上了重跑，投递 pending 再投递 success，Multica 也在 pending 期间评估过条件：那时条件不满足，规则不再记得上次满足过，随后的成功算新的，再触发一次。
+  - 适配器投递了 pending 和 success，但 Multica 没在 pending 期间评估：它前后看到的是同一个结果，不触发。
+- PR 被挤出列表页之后，适配器改用 get-pull 读它，这个接口不带时间戳，这时发的 Pipeline Hook 也没有，Multica 就按到达时间入库。之后同一 head 再来一条带真实时间戳的 Pipeline Hook（PR 回到列表页），只要它的 `updated_at` 比那次到达早，这条就被丢弃，仍回 202，库里停在先前入库的状态，比如最终结果没更新。这不需要两边的时钟有偏差：PR 没有新改动却回到列表页时，它的 `updated_at` 本来就早于那次到达。PR 又有改动、`updated_at` 比那次到达晚的，照常入库。这是模拟服务上的结果，真实 CNB 上会不会遇到见[测试边界](#测试边界)。
+- 适配器照实投递 CNB 报告的状态，不拦“已合并又变回未合并”。v0.17.1 起 Multica 按 `updated_at` 区分：时间戳没变的（先 `merged(T)`，再 `open(T)`）收下但不采纳，库里仍是 merged；时间戳更晚的（`open(T+1h)`）采纳，库里变成 open。v0.17.0 及更早两种都采纳。三条投递都回 202。这是 Multica 服务端的入库规则，不代表 CNB 实际会先后发出这样的事件。
 
 ### 测试边界
 
 - 适配器一侧的测试都在本地跑，CNB 和 Multica 都是模拟服务，不连任何真实实例。
 - GitLab 解析这部分和 Multica v0.18.0 的真实代码对过：`internal/testdata/multica-v0.18.0/normalized.json` 是那段代码读适配器 payload 的结果，重跑方法见同目录的 README。
 - 入库规则、关联和唤醒是按 Multica v0.18.0 源码转写的测试替身（`internal/server/multica_v0180_test.go`），真实的 poller 和两个客户端对着它跑。没有对着真实运行的 Multica 和数据库验证，GitHub PR、合并后 issue 状态的实际流转也不在其中。
+- [已知限制](#已知限制)里的合并回退、缺时间戳和同一 head 重跑是模拟推演：把 v0.18.0 的入库 SQL（`vcs.sql` 的 `UpsertVCSPullRequest`、`UpsertVCSCommitStatus`）和条件评估（`issue_wakeup_condition.go` 的 `pollCondition`）转写进测试替身，再按指定的顺序投递事件。合并回退依次发 `merged(T)`、`open(T)`、`open(T+1h)`；缺时间戳用同一个时钟，先发不带时间戳的 pending，再发同一 head、时间戳早一分钟的 success；重跑分“两轮之间跑完”“适配器投递了中间状态且 Multica 在 pending 期间评估过”“适配器投递了中间状态但 Multica 错过了 pending”三种。它们说明 Multica 收到这样一串事件会怎么入库、会不会触发，不代表 CNB 实际会生成这些事件序列。缺时间戳那条在真实 CNB 上的前提（PR 没有新改动却回到列表页，并且恰好在这一轮出 CI 结果）没有验证。
 - `multica chat wakeup create --until-pr owner/repo#N` 的参数说明写的是 GitHub，没有验证它对 CNB 的 PR 是否有效。
 
 ## HTTP 接口
@@ -219,13 +226,13 @@ curl -s -X POST -H "Authorization: Bearer $ADAPTER_ADMIN_TOKEN" 'localhost:8080/
 | 日志里 CNB 401/403 | `ADAPTER_CNB_TOKEN` 错误、过期或权限不足 |
 | 投递 401 | `ADAPTER_MULTICA_WEBHOOK_SECRET` 与 Multica 不一致 |
 | 投递 404 | webhook URL 里的连接 id 不对（连接被重建过？） |
-| 日志有 `delivered merge request`，Multica 上没变化 | Multica 丢弃了这条事件，但仍回 202：它的 `updated_at` 比 Multica 里记录的旧（CNB 上的 `updated_at` 回退了），或者 v0.17.1 起它想把已合并的 PR 改回未合并。后者是 Multica 的规则，不是故障 |
+| 日志有 `delivered merge request`，Multica 上没变化 | Multica 丢弃了这条事件，但仍回 202：它的 `updated_at` 比 Multica 里记录的旧（CNB 上的 `updated_at` 回退了）；或者 v0.17.1 起 `updated_at` 没变，而它想把已合并的 PR 改回未合并，这是 Multica 的规则，不是故障。`updated_at` 更晚的回退会被采纳（入库状态变成 open），不属于这一行 |
 | 日志有 `delivered pipeline`，checks bar 没变化 | 多数不是故障：CI 从 pending 变 running，Multica 都算“进行中”；或者 PR 刚推了新提交而这一轮 MR 事件没发出去（日志的 `errors` 里有），Multica 里的 PR 还指着旧 head，下一轮重发后恢复 |
 | 启动报 `cannot load state` | `~/.multica-cnb-adapter/state.json` 损坏；移走它即可，下一轮按第一次轮询处理 |
 | 报 `repository list: ... HTTP 401` | `ADAPTER_MULTICA_TOKEN` 过期或被吊销，重新创建一个 |
 | PR 没出现在 issue 上 | 仓库不在 Multica 的仓库列表里，或者标题、分支名里没有 issue 编号，描述里也没有关闭关键字 |
 | `--until-pr merged` 不触发 | issue 没有关联的 PR（规则的 `last_error` 含 `No pull request is linked to this issue`），或者合并事件还没投递：看适配器日志和 `/healthz` 里 `last_poll` 的 `errors` |
-| `--until-pr checks` 一直等 | ① issue 没有关联的 PR；② CI 还在跑；③ CI 跑了超过 `ADAPTER_CHECKS_WATCH_TIMEOUT`，适配器已停止跟踪，调大它；④ 注册时 CI 已经出结果，这个条件等的是新的结果，再推一次提交或等重跑出不同结果 |
+| `--until-pr checks` 一直等 | ① issue 没有关联的 PR；② CI 还在跑；③ PR 已合并、关闭或被挤出列表页，CI 又跑了超过 `ADAPTER_CHECKS_WATCH_TIMEOUT`，适配器已停止跟踪，调大它；④ 注册时 CI 已经出结果，这个条件等的是新的结果，再推一次提交，或等重跑出不同结果。同一 head 重跑、结果相同的不一定再触发，见[已知限制](#已知限制) |
 | `--until-pr conflicts` 一直等 | 预期行为：Multica 只对 GitHub PR 检测冲突，CNB 的 PR 上用不了 |
 
 ## 开发

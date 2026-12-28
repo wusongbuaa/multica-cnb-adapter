@@ -220,10 +220,14 @@ func parseCIStatus(body []byte) (ciStatus, error) {
 // ---- the handler, the upserts and the link pass -----------------------------
 
 // eventTime is parseGHTimeRequired: the provider's own time, or the moment
-// the hook arrived when it carried none that could be read.
-func eventTime(s string) time.Time {
+// the hook arrived when it carried none that could be read. The arrival is
+// read off the fake's clock, which a test may fix.
+func (m *multicaFake) eventTime(s string) time.Time {
 	if t, err := time.Parse(time.RFC3339, s); err == nil {
 		return t
+	}
+	if m.now != nil {
+		return m.now().UTC()
 	}
 	return time.Now().UTC()
 }
@@ -276,7 +280,11 @@ func (r mergeRule) String() string {
 	return "Multica >= 0.17.1"
 }
 
-// admits reports whether an incoming event updates the stored row.
+// admits reports whether an incoming event updates the stored row. Under the
+// newer rule it is the WHERE clause of UpsertVCSPullRequest (vcs.sql, v0.18.0
+// lines 121-123): a newer event always, and an event with an equal timestamp
+// unless the stored PR is merged and the new one is not. Taking a merge back
+// therefore needs a newer timestamp, under that rule.
 func (r mergeRule) admits(stored, incoming *mirroredPR) bool {
 	switch r {
 	case mergeRuleTo0170:
@@ -304,6 +312,9 @@ type multicaFake struct {
 	rule   mergeRule
 	// issues are the identifiers of the issues that exist.
 	issues map[string]bool
+	// now is the clock an event without a readable time is stamped with.
+	// Nil means the real one.
+	now func() time.Time
 
 	mu               sync.Mutex
 	hooks            int
@@ -356,7 +367,7 @@ func (m *multicaFake) mirrorPullRequest(ev pullRequest) {
 	}
 	key := fmt.Sprintf("%s/%s#%d", ev.RepoOwner, ev.RepoName, ev.Number)
 	prev, stored := m.prs[key]
-	row := &mirroredPR{pullRequest: ev, updated: eventTime(ev.UpdatedAt)}
+	row := &mirroredPR{pullRequest: ev, updated: m.eventTime(ev.UpdatedAt)}
 	if stored && !m.rule.admits(prev, row) {
 		m.turnedAway++
 		return
@@ -385,13 +396,16 @@ func (m *multicaFake) mirrorPullRequest(ev pullRequest) {
 	}
 }
 
-// mirrorCIStatus is mirrorVCSCIStatus: one row per commit, and an older
-// event never overwrites a newer one.
+// mirrorCIStatus is mirrorVCSCIStatus and UpsertVCSCommitStatus: one row per
+// commit and context, overwritten when the event's time is not older than
+// the stored one. An event with no readable time is stamped with its
+// arrival, and one that is older than the stored row changes nothing. Both
+// are answered like any other hook.
 func (m *multicaFake) mirrorCIStatus(ev ciStatus) {
 	if ev.SHA == "" || ev.State == "" {
 		return
 	}
-	in := mirroredCheck{state: ev.State, updated: eventTime(ev.UpdatedAt)}
+	in := mirroredCheck{state: ev.State, updated: m.eventTime(ev.UpdatedAt)}
 	if old, ok := m.checks[ev.SHA]; ok && in.updated.Before(old.updated) {
 		return
 	}
@@ -532,8 +546,11 @@ func (m *multicaFake) register(issue, event string) *wakeupRule {
 	return w
 }
 
-// poll is one evaluation, which Multica runs every 30s. The rule fires when
-// the condition holds and is news: a key it did not hold before.
+// poll is one evaluation, pollCondition (v0.18.0 lines 616-646), which
+// Multica runs every 30 seconds and sooner when a related event arrives. The
+// rule fires when the condition holds and is news: a key it did not hold
+// before. A condition that does not hold leaves no state behind, so keys
+// that held before it are news again once they hold once more.
 func (w *wakeupRule) poll(m *multicaFake) (bool, evaluation) {
 	e := m.wakeup(w.issue, w.event)
 	news := e.Met

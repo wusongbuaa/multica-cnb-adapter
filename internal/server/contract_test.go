@@ -368,6 +368,55 @@ func TestWhatMulticaDoesWithAMergeRequestHookThatIsNotNewer(t *testing.T) {
 	}
 }
 
+// TestATakenBackMergeNeedsANewerTimestamp is the merge rule on three hooks in
+// a row: merged(T), open(T), open(T+1h). Multica 0.17.1 and later keeps the
+// PR merged at the equal timestamp and takes the merge back at the newer
+// one; 0.17.0 and earlier takes it back at both. Every hook is answered 202.
+//
+// This is Multica's storage rule (UpsertVCSPullRequest, vcs.sql), exercised
+// on the double with hooks from the adapter's own builder. It does not say
+// that CNB produces such a sequence: whether it does was not checked against
+// CNB. The adapter's part is to deliver what CNB reports, with CNB's
+// updated_at.
+func TestATakenBackMergeNeedsANewerTimestamp(t *testing.T) {
+	for _, rule := range bothRules {
+		t.Run(rule.String(), func(t *testing.T) {
+			m := newMulticaFake(rule, "WS-9")
+			steps := []struct {
+				hook, state, updated string
+				// stored is the PR's state in Multica afterwards.
+				stored     string
+				turnedAway int
+			}{
+				{"merged(T)", "merged", stamp, "merged", 0},
+				{"open(T)", "open", stamp, "open", 0},
+				{"open(T+1h)", "open", later, "open", 0},
+			}
+			if rule == mergeRuleFrom0171 {
+				// The rule protects a merge at an equal timestamp only.
+				steps[1].stored, steps[1].turnedAway = "merged", 1
+			}
+			for _, step := range steps {
+				before := m.snapshot()
+				if status := m.deliver(t, "Merge Request Hook", gitlab.MergeRequest(cnbPull(step.state, step.updated), "")); status != http.StatusAccepted {
+					t.Fatalf("%s: Multica answers %d, not a 202", step.hook, status)
+				}
+				after := m.snapshot()
+				if pr := m.pr(550); pr.State != step.stored {
+					t.Errorf("%s: Multica stores %q, want %q", step.hook, pr.State, step.stored)
+				}
+				if got := after.turnedAway - before.turnedAway; got != step.turnedAway {
+					t.Errorf("%s: turned away %d hooks, want %d", step.hook, got, step.turnedAway)
+				}
+			}
+			// The merge was news once, when it happened.
+			if got := m.snapshot().mergeTransitions; got != 1 {
+				t.Fatalf("merges that were news: %d, want 1", got)
+			}
+		})
+	}
+}
+
 // TestWhatMulticaDoesWithPipelineHooksOutOfOrder: a newer state at the same
 // timestamp replaces the stored one, an older hook changes nothing.
 func TestWhatMulticaDoesWithPipelineHooksOutOfOrder(t *testing.T) {
@@ -391,23 +440,53 @@ func TestWhatMulticaDoesWithPipelineHooksOutOfOrder(t *testing.T) {
 
 // A pipeline hook built from get-pull, which is how the adapter follows a PR
 // pushed off the list page, carries no timestamp: that answer has none. Multica
-// files it under the time the hook arrived, and from then on turns away a
-// hook with the PR's own, older one. Only a Multica whose clock runs well
-// ahead of CNB's ever meets that (README, 兼容性).
+// files it under the time the hook arrived. A later hook for the same head
+// that carries the PR's own updated_at, as the list page does, is turned away
+// when that lies before the arrival, with a 202 all the same, and the result
+// it brought is lost. One clock is enough for that: a PR's updated_at is
+// usually in the past by the time a hook about it arrives.
+//
+// Scope: the rule of UpsertVCSCommitStatus on hooks the adapter's builder
+// makes from the two sanitized CNB answers for PR 550. Whether CNB returns a
+// PR to the list page, where hooks carry timestamps, without moving its
+// updated_at past such an arrival was not checked against CNB.
 func TestAPipelineHookWithoutATimestampTakesTheArrivalTime(t *testing.T) {
 	getPull := fixturePull(t, "get-pull-550.json")
+	listPull := fixturePull(t, "pull-550-from-list.json")
+	if getPull.UpdatedAt != "" || getPull.LastActedAt != "" || getPull.CreatedAt != "" || listPull.UpdatedAt != stamp || getPull.Head.SHA != listPull.Head.SHA {
+		t.Fatalf("the answers should describe one head, the get-pull one without a time: %q %q", getPull.UpdatedAt, listPull.UpdatedAt)
+	}
 	m := newMulticaFake(mergeRuleFrom0171)
-	before := time.Now().UTC()
-	m.deliver(t, "Pipeline Hook", gitlab.Pipeline(getPull, cnb.CommitStatuses{State: "pending"}))
-	arrived, after := m.checkTime(mergedHead), time.Now().UTC()
-	if arrived.Before(before) || arrived.After(after) {
-		t.Fatalf("filed at %v, which is not between %v and %v", arrived, before, after)
+	// One clock for both: the hook without a timestamp arrives a minute
+	// after the PR was last updated.
+	arrival, err := time.Parse(time.RFC3339, stamp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arrival = arrival.Add(time.Minute)
+	m.now = func() time.Time { return arrival }
+
+	if status := m.deliver(t, "Pipeline Hook", gitlab.Pipeline(getPull, cnb.CommitStatuses{State: "pending"})); status != http.StatusAccepted {
+		t.Fatalf("the hook without a timestamp: %d, not a 202", status)
+	}
+	if got := m.check(mergedHead); got != "pending" || !m.checkTime(mergedHead).Equal(arrival) {
+		t.Fatalf("stored %q at %v, want pending at the arrival %v", got, m.checkTime(mergedHead), arrival)
 	}
 
-	// The list page does know the PR's updated_at, which lies before that.
-	m.deliver(t, "Pipeline Hook", gitlab.Pipeline(cnbPull("merged", stamp), cnb.CommitStatuses{State: "success"}))
-	if got := m.check(mergedHead); got != "pending" {
-		t.Fatalf("checks of the head = %q; an older hook should not have applied", got)
+	// The same head as the list page shows it, CI passed. Its updated_at is
+	// the minute before the arrival.
+	if status := m.deliver(t, "Pipeline Hook", gitlab.Pipeline(listPull, cnb.CommitStatuses{State: "success"})); status != http.StatusAccepted {
+		t.Fatalf("the hook with the PR's own time: %d, not a 202", status)
+	}
+	if got := m.check(mergedHead); got != "pending" || !m.checkTime(mergedHead).Equal(arrival) {
+		t.Fatalf("the passed result replaced the pending one: %q at %v", got, m.checkTime(mergedHead))
+	}
+
+	// A time at or after the arrival is applied.
+	listPull.UpdatedAt = arrival.Format(time.RFC3339)
+	m.deliver(t, "Pipeline Hook", gitlab.Pipeline(listPull, cnb.CommitStatuses{State: "success"}))
+	if got := m.check(mergedHead); got != "passed" {
+		t.Fatalf("stored %q, want passed", got)
 	}
 }
 
@@ -453,6 +532,70 @@ func TestTheChecksWakeupFollowsThePipelinesTheAdapterFiles(t *testing.T) {
 	late := m.register("WS-9", "checks_finished")
 	if fire, e := late.poll(m); fire || !e.Met {
 		t.Fatalf("a finished result that was there at registration fired: fired=%v %+v", fire, e)
+	}
+}
+
+// TestWhatARerunOnTheSameHeadDoesToTheChecksWakeup: CI is run again on a head
+// that already passed, and passes again. Whether --until-pr checks fires a
+// second time is settled between the adapter and Multica's evaluation
+// (pollCondition, v0.18.0 lines 631-645):
+//
+//   - The adapter delivers a change of (head, result). A re-run that starts
+//     and ends between two cycles is never delivered, so nothing changes in
+//     Multica, and a result that is already there is not news.
+//   - A re-run the adapter sees is delivered as pending and then as passed.
+//     If Multica evaluated the condition while the head was pending, that
+//     left no state behind, so the pass is news again. If Multica looked only
+//     once the head had passed, it holds the same keys as before and the rule
+//     stays quiet.
+//
+// The poller and both clients are the adapter's; the storage and the
+// evaluation are the double's.
+func TestWhatARerunOnTheSameHeadDoesToTheChecksWakeup(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// seen: the adapter polls while CI runs again, and delivers it.
+		// looked: Multica evaluates the condition in the meantime.
+		seen, looked, fire bool
+	}{
+		{"the re-run starts and ends between two cycles", false, false, false},
+		{"the adapter never sees the re-run, Multica looks in the meantime", false, true, false},
+		{"the adapter delivers the re-run and Multica sees the head pending", true, true, true},
+		{"the adapter delivers the re-run but Multica looks only once it passed", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newAdapter(t, mergeRuleFrom0171)
+			_, finished, _ := a.opened(t, "success")
+
+			a.cnb.setChecks("pending")
+			if tc.seen {
+				if st := a.cycle(); st.PipelineEvents != 1 || a.multica.check(mergedHead) != "pending" {
+					t.Fatalf("the re-run must be delivered, and stored as pending: %+v, stored %q", st, a.multica.check(mergedHead))
+				}
+			}
+			if tc.looked {
+				if fire, e := finished.poll(a.multica); fire {
+					t.Fatalf("fired although nothing new holds: %+v", e)
+				}
+			}
+			a.cnb.setChecks("success")
+			st := a.cycle()
+			want := 0
+			if tc.seen {
+				want = 1
+			}
+			if st.PipelineEvents != want || len(st.Errors) != 0 || a.multica.check(mergedHead) != "passed" {
+				t.Fatalf("CI passed again: %+v, stored %q", st, a.multica.check(mergedHead))
+			}
+
+			fire, e := finished.poll(a.multica)
+			if fire != tc.fire || !e.Met {
+				t.Fatalf("fired=%v, want %v: %+v", fire, tc.fire, e)
+			}
+			if fire, _ := finished.poll(a.multica); fire {
+				t.Fatal("fired again although nothing changed")
+			}
+		})
 	}
 }
 

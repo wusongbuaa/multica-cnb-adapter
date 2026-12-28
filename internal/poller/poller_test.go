@@ -653,6 +653,54 @@ func TestTheWatchEndsWhenItsTimeoutRunsOut(t *testing.T) {
 	}
 }
 
+// The watch timeout is for PRs that need following once they stop being open
+// (the test above) or leave the list page (the test after this). An open PR
+// that stays on the page has its checks read every cycle, however long CI
+// takes.
+func TestAnOpenPROnTheListPageIsCheckedHoweverLongCITakes(t *testing.T) {
+	h := newHarness(t, hour)
+	h.cnb.checks = cnb.CommitStatuses{State: "pending"}
+	h.cnb.setPulls(repo, openPull(t))
+	if st := h.cycle(); st.PipelineEvents != 1 {
+		t.Fatalf("pending must be delivered, which starts the watch clock: %+v", st)
+	}
+	start := h.now
+
+	// A second before the timeout, and long after it.
+	for _, at := range []time.Duration{hour - time.Second, 3 * hour} {
+		h.now = start.Add(at)
+		if st := h.cycle(); !h.cnb.called("checks:") || st.PipelineEvents != 0 {
+			t.Fatalf("%v in: calls %v, stats %+v", at, h.cnb.calls, st)
+		}
+	}
+	h.cnb.checks = cnb.CommitStatuses{State: "success"}
+	if st := h.cycle(); st.PipelineEvents != 1 {
+		t.Fatalf("three hours in, the result is still delivered: %+v", st)
+	}
+}
+
+// Off the list page, an open PR is followed only for the watch: read through
+// get-pull until the timeout, not after it.
+func TestAWatchedOpenPROffTheListPageStopsAtTheTimeout(t *testing.T) {
+	h := newHarness(t, 2*hour) // the watch clock starts at t=0
+	h.cnb.checks = cnb.CommitStatuses{State: "pending"}
+	h.cnb.setPulls(repo, openPull(t))
+	h.cycle()
+	h.cnb.setPulls(repo) // pushed off the page
+	h.cnb.details[550] = openPull(t)
+	start := h.now
+
+	h.now = start.Add(2*hour - time.Second)
+	if st := h.cycle(); !h.cnb.called("checks:") || st.Watched != 1 {
+		t.Fatalf("still within the watch: calls %v, stats %+v", h.cnb.calls, st)
+	}
+	h.now = start.Add(2 * hour)
+	h.cnb.checks = cnb.CommitStatuses{State: "success"}
+	if st := h.cycle(); h.cnb.called("checks:") || st.PipelineEvents != 0 {
+		t.Fatalf("watch expired: calls %v, stats %+v", h.cnb.calls, st)
+	}
+}
+
 func TestAWatchedPROffTheListPageIsReadThroughGetPull(t *testing.T) {
 	h := mergedMidBuild(t, 6*hour)
 	h.cnb.setPulls(repo) // pushed off the page
