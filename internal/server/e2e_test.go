@@ -84,7 +84,7 @@ func TestMulticaReadsChangeCountsWhileHandlingTheHook(t *testing.T) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&hook)
 
-		// gitlabProvider.PullRequestStats, Multica v0.15.0.
+		// gitlabProvider.PullRequestStats, unchanged since Multica v0.14.3.
 		payload, _ := json.Marshal(map[string]any{
 			"query": `query($path: ID!, $iid: String!) {
   project(fullPath: $path) { mergeRequest(iid: $iid) { diffStatsSummary { additions deletions fileCount } } }

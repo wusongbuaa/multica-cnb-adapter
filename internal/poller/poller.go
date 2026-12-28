@@ -10,7 +10,9 @@
 //     repository would move the issues of its old PRs. Open PRs are delivered
 //     at first sight. A backfill is an explicit, forced cycle.
 //   - A rejected delivery is retried. State advances only when Multica
-//     answered 2xx. Multica's updated_at gate makes a repeated event harmless.
+//     answered 2xx. A repeated event is harmless: Multica files it again
+//     under the same updated_at and does not complete issues twice for one
+//     merge.
 //   - Unfinished checks are followed. A PR merged while CI runs, or pushed off
 //     the list page, keeps having its checks read until they finish or the
 //     watch timeout runs out.

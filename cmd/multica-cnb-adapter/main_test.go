@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -41,9 +42,11 @@ func TestCheckReportsBothSides(t *testing.T) {
 		_, _ = w.Write([]byte(`[{"number":"1"}]`))
 	}))
 	defer cnbSrv.Close()
-	var gotEvent, gotToken string
+	var gotEvent, gotToken, gotBody string
 	multicaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotEvent, gotToken = r.Header.Get("X-Gitlab-Event"), r.Header.Get("X-Gitlab-Token")
+		raw, _ := io.ReadAll(r.Body)
+		gotBody = string(raw)
 		if gotToken != "right" {
 			http.Error(w, "invalid signature", http.StatusUnauthorized)
 			return
@@ -63,8 +66,11 @@ func TestCheckReportsBothSides(t *testing.T) {
 	if code := run([]string{"check"}, &out, &errOut); code != 0 {
 		t.Fatalf("code %d:\n%s%s", code, out.String(), errOut.String())
 	}
-	if gotEvent != "System Hook" {
-		t.Fatalf("check must use an event Multica ignores, sent %q", gotEvent)
+	// Multica mirrors a System Hook only when its object_kind is
+	// merge_request; the probe names itself instead, so it is authenticated,
+	// acknowledged and dropped.
+	if gotEvent != "System Hook" || gotBody != `{"object_kind":"multica_cnb_adapter_check"}` {
+		t.Fatalf("check must use an event Multica ignores, sent %q %s", gotEvent, gotBody)
 	}
 
 	t.Setenv("ADAPTER_MULTICA_WEBHOOK_SECRET", "wrong")
@@ -83,7 +89,8 @@ func TestCheckReportsBothSides(t *testing.T) {
 func TestCheckReadsTheRepositoryListFromMultica(t *testing.T) {
 	cnbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`[]`)) }))
 	defer cnbSrv.Close()
-	repos := `[{"url":"https://cnb.cool/org/b"},{"url":"https://github.com/org/x"},{"url":"https://cnb.cool/org/a.git"}]`
+	// A repository listed twice, once with a .git suffix, is polled once.
+	repos := `[{"url":"https://cnb.cool/org/b"},{"url":"https://github.com/org/x"},{"url":"https://cnb.cool/org/a.git"},{"url":"https://cnb.cool/org/b.git"}]`
 	multicaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/workspaces/ws" {
 			_, _ = w.Write([]byte(`{"repos":` + repos + `}`))
@@ -106,6 +113,12 @@ func TestCheckReadsTheRepositoryListFromMultica(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output lacks %q:\n%s", want, out.String())
 		}
+	}
+	if got := strings.Count(out.String(), "✓ CNB org/b:"); got != 1 {
+		t.Errorf("org/b was reported %d times:\n%s", got, out.String())
+	}
+	if strings.Index(out.String(), "org/a") > strings.Index(out.String(), "org/b") {
+		t.Errorf("repositories are not reported in order:\n%s", out.String())
 	}
 
 	repos = `[]` // what a guest's token sees
