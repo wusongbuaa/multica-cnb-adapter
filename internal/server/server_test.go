@@ -217,3 +217,27 @@ func TestGraphQLRejectsOtherQueries(t *testing.T) {
 		}
 	}
 }
+
+// Multica's lookup has a fixed shape. Anything else that reaches the
+// endpoint is not answered as GraphQL: it is a 400, and no more than 64 KiB
+// of it is read.
+func TestGraphQLRefusesABodyItCannotRead(t *testing.T) {
+	srv, _ := newServer(nil)
+	defer srv.Close()
+	for name, body := range map[string][]byte{
+		"not JSON":  []byte(`<html>Sign in</html>`),
+		"truncated": []byte(`{"query":`),
+		"too large": []byte(`{"query":"` + strings.Repeat("x", 64<<10) + `"}`),
+	} {
+		req, _ := http.NewRequest("POST", srv.URL+"/api/graphql", bytes.NewReader(body))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || strings.TrimSpace(string(raw)) != `{"errors":[{"message":"invalid request body"}]}` {
+			t.Errorf("%s: %d %s", name, resp.StatusCode, raw)
+		}
+	}
+}

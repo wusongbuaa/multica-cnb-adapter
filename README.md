@@ -18,12 +18,14 @@ Multica 不需要任何改动。
 | Multica 功能 | 是否支持 |
 |---|---|
 | PR 卡片（标题、作者、头像、分支、状态、草稿） | 支持 |
-| issue 关联（标题、分支名中的 issue key，描述里的 `Closes WS-1` 等关闭关键字） | 支持 |
+| issue 关联（标题、分支名中的 issue 编号，标题或描述里的 `Closes WS-1` 等关闭关键字） | 支持 |
 | checks bar（CI 总体状态） | 支持 |
-| PR 合并后自动推进 issue 状态 | 支持 |
-| issue wakeup `--until-pr merged` / `checks_finished` | 支持 |
+| PR 合并后自动推进 issue 状态 | 支持：关联的 PR 全部合并后，按工作区的 `pr_merge_status` 推进（默认 Done） |
+| issue wakeup `--until-pr merged` | 支持 |
+| issue wakeup `--until-pr checks` | 支持，等的是新的 CI 结果，见[兼容性](#与-multica-018-的兼容性) |
+| issue wakeup `--until-pr conflicts` | 不支持：Multica 只对 GitHub PR 检测冲突 |
 | PR 增删行数（`+x −y`） | 支持，需要 Multica ≥ 0.14.3 |
-| `merged_at`、wakeup `conflicts` 条件、失败 check 名称 | 不支持（Multica 的 GitLab 解析不读这些字段） |
+| 合并时间（`merged_at`）、失败的 check 名称 | 不显示：Multica 的 GitLab 解析不读这些字段 |
 
 ## 安装
 
@@ -92,7 +94,7 @@ multica-cnb-adapter serve
 | `ADAPTER_MULTICA_TOKEN` | 是* | | Multica 的个人访问令牌（`mul_...`，敏感），用来读仓库列表，见[仓库列表](#仓库列表) |
 | `ADAPTER_CNB_REPOS` | 是* | | 固定的仓库列表，逗号分隔，如 `my-org/my-repo`。设置后优先，不再读 Multica |
 | `ADAPTER_MULTICA_API_URL` | | webhook URL 中 `/api/webhooks/` 之前的部分 | Multica API 地址，和 webhook 不在同一处时才需要设 |
-| `ADAPTER_POLL_INTERVAL` | | `3m` | 轮询间隔，秒数或 `90s`、`5m` 这类写法，最小 10s |
+| `ADAPTER_POLL_INTERVAL` | | `3m` | 轮询间隔，秒数或 `90s`、`5m` 这类写法，最小 10s。启动后先跑一轮，之后按间隔跑 |
 | `ADAPTER_POLL_PAGE_SIZE` | | `50` | 每个仓库每轮读取最近更新的 PR 数（1–100） |
 | `ADAPTER_CHECKS_WATCH_TIMEOUT` | | `6h` | 未完成 CI 的最长跟踪时间，见下文；`0` 关闭 |
 | `ADAPTER_LISTEN_ADDR` | | `:8080` | HTTP 监听地址 |
@@ -135,11 +137,66 @@ multica-cnb-adapter serve
 ## 运行方式
 
 - **历史 PR 静默**：第一次轮询某个仓库时，未合并的 PR 正常投递；在那之前就已合并或关闭的只记录、不投递，避免旧 PR 批量推进 issue 状态。需要回填时用 `/admin/poll?force=1`，先加 `dry_run=1` 看影响面。
-- **只在变化时投递**：PR 的 `updated_at`、状态、是否合并、是否草稿、标题、head sha 任一变化才发 MR 事件；CI 按 (head sha, 总体状态) 去重。
-- **投递失败自动重试**：Multica 拒收（非 2xx）或网络错误时不记录状态，下一轮重发。Multica 按 `updated_at` 去重，重发无害。
+- **只在变化时投递**：PR 的 `updated_at`、状态、是否合并、是否草稿、标题、head sha 任一变化才发 MR 事件，所以 `updated_at` 没动但状态变了（打开到合并）也会发；CI 按 (head sha, 总体状态) 去重。没有变化的一轮什么都不发。
+- **投递失败自动重试**：Multica 拒收（非 2xx）或网络错误时不记录状态，下一轮重发。重发是幂等的：Multica 按 `updated_at` 判断新旧，同一条事件再入库一次不会把 issue 再推进一遍。
 - **未完成的 CI 跟到出结果**：CI 还在跑时 PR 就被合并、关闭或挤出列表页，适配器仍会继续读它的 CI，直到出结果或超过 `ADAPTER_CHECKS_WATCH_TIMEOUT`（从该 head 第一次看到未完成状态起算）。这个值要比最慢的流水线长。
 - **增删行数**：每次投递 MR 事件前，先读一次该 PR 的变更文件（CNB `/pulls/{number}/files`），把行数留在内存里。Multica 处理这条事件时会回调 `/api/graphql` 查行数，适配器直接用这份数据回答。读取失败不影响投递，Multica 那边只是不显示（同一个 head 已有的行数会保留）。Multica 只在连接配置了 token 时才回调，没设 `ADAPTER_GITLAB_TOKEN` 时连接 token 随便填一个即可。
 - **限流**：CNB 返回 429 时立即结束本轮，下一轮继续。
+
+## 与 Multica 0.18 的兼容性
+
+对照官方 Multica v0.18.0（commit `6fa2e2ea`）的 GitLab Provider、webhook 处理、VCS 入库 SQL 和唤醒条件逐项核对，没有发现不兼容：配置、仓库列表发现和投递行为都不需要改。GitLab 解析器和入库 SQL 在 v0.13.0 到 v0.18.0 之间只变过两处，v0.14.3 加了行数查询，v0.17.1 改了时间戳相同时的入库规则，下文都写了；webhook 处理和唤醒只核对了 v0.18.0，更早的版本没有核对。
+
+### Multica 从 hook 里读什么
+
+| Hook | Multica 读取 | 适配器怎么填 |
+|---|---|---|
+| `Merge Request Hook` | `X-Gitlab-Token`，与连接的 secret 比较，这就是全部鉴权；`project.path_with_namespace`、`user`；`object_attributes` 的 `iid` `title` `description` `state` `action` `source_branch` `url` `draft` `work_in_progress` `created_at` `updated_at` `last_commit.id` | 由 CNB PR 翻译。`last_commit.id` 是 PR 的 head sha，`updated_at` 是 CNB 自己的 `updated_at`（没有则 `last_acted_at`），不另生成。`merged_at`、`closed_at`、`changes` 等照 GitLab 的样子发，但 Multica 不读 |
+| `Pipeline Hook` | `object_attributes` 的 `sha` `status` `url` `finished_at`（空则 `created_at`）；每个 commit 归入固定的 context `gitlab/pipeline`，一条状态 | `sha` 用 PR 的 head sha，不用 CNB commit-statuses 返回的合并结果提交，否则和 PR 对不上；`status` 是 CI 总体状态；`finished_at` 是 PR 的 `updated_at`（没有则 `last_acted_at`） |
+| 其他 `X-Gitlab-Event` | 不处理，照样回 202 | `multica-cnb-adapter check` 发的 `System Hook` 落在这里 |
+
+状态只看 `state`，Multica 把它归成 `merged`、`closed`、`draft`、`open`；`action` 读了但不据此判定。CI 状态归成 `passed`（`success`、`skipped`）、`failed`（`failed`、`canceled`），其余都算还在跑。
+
+### 入库规则
+
+- **MR 事件**：Multica 拿 `updated_at` 和库里这条 PR 的记录比新旧。
+  - v0.17.1 起（含 0.18.0）：更新的覆盖；**时间戳相等的也覆盖**，打开到合并、改标题都生效；唯一被拒绝的是把已合并的 PR 改回未合并。更旧的丢弃。
+  - v0.17.0 及更早：相等或更新的覆盖，包括把已合并改回未合并；更旧的丢弃。
+- **CI 事件**：每个 commit 一条，时间戳不比库里的旧就覆盖。CI 在 PR 的 `updated_at` 没动时从运行中变为成功，后一条照样生效。
+- **合并推进**：Multica 在两种情况下重新判定 issue 状态：PR 与 issue 的关联变了（新关联上，或未合并的 PR 不再声明这个编号），或者这个 PR 刚变成已合并。判定规则是关联的 PR 全部已合并才推进，所以同一次合并的事件重发多少次都只推进一遍；两个 PR 关联同一个 issue 时，后合并的那个才推进。
+- **丢弃不通知**：被丢弃的事件 Multica 也回 202。适配器日志里的 `delivered` 只说明 Multica 收下了，不说明它采纳了。
+
+### 唤醒
+
+`multica issue wakeup create --until-pr checks|merged|conflicts` 是 CLI 的写法，存进规则的是协议条件 `pull_request` 的 `checks_finished`、`merged`、`conflicts`，在 Multica 的界面和 API 里看到的是后者。Multica 至多每 30 秒检查一次，关联 PR 有新事件时也会提前检查。
+
+| 能力 | 支持 | 说明 |
+|---|---|---|
+| PR 关联 | 是 | 标题、分支名里的 issue 编号直接关联；描述里只有跟在 `Closes` / `Fixes` / `Resolves` 后面的编号才关联，只写编号不关联。关键字只负责关联 |
+| 合并推进 issue 状态 | 是 | 关联的 PR 全部合并后，issue 移到工作区 `pr_merge_status` 指定的状态，默认 Done，设为 `none` 则不动；单个 issue 上也能关掉。issue 已完成、已取消，或目标状态不在项目工作流里时不动 |
+| `--until-pr merged` | 是 | 任何一个关联的 PR 已合并就满足；注册时已经满足，下一次检查就触发 |
+| `--until-pr checks` | 是 | 按关联 PR **当前 head** 的 CI 状态判定：有失败就触发，全部通过也触发，还在跑或没有状态就继续等。它等的是新的结果：注册时已经出结果的 head 不算，要等新 head，或同一 head 重跑出不同结果 |
+| `--until-pr conflicts` | 否 | Multica 只对 GitHub PR 检测冲突。CNB 上的 PR 永远不满足，规则一直挂着，`last_error` 是 `Condition pending: Merge conflicts can only be detected on GitHub pull requests; …` |
+
+### 重复与乱序
+
+- 重复轮询：适配器只在上面列的签名变化时发 MR 事件，没变化的一轮什么都不发，重启后也一样。
+- 重发：投递失败的那条下一轮重发，Multica 按 `updated_at` 幂等处理。
+- 乱序：每个 PR 的事件按顺序投递。某条没发出去时状态不前进，下一轮重新读 CNB、发当时最新的样子，不会把旧快照补发到新快照后面。真有旧事件到了 Multica，它也按 `updated_at` 丢弃。
+
+### 已知限制
+
+- CI 跑得比 `ADAPTER_CHECKS_WATCH_TIMEOUT` 还久：适配器停止跟踪，最终结果不再投递，Multica 的 checks bar 停在最后投递的状态，`--until-pr checks` 也就一直等。把这个值调到比最慢的流水线长。
+- 同一个 head 重跑，结果不变（成功到成功）：适配器不投递，`--until-pr checks` 不会为它再触发一次。
+- PR 被挤出列表页之后，适配器改用 get-pull 读它，这个接口不带时间戳，这时发的 Pipeline Hook 也没有，Multica 就按到达时间入库。之后同一 head 再来一条带真实时间戳的事件（PR 又有改动，回到列表页），这条的 CNB 时间戳要比那次到达还早才会被丢弃，所以只有 Multica 主机的时钟快过 CNB 时才会发生。
+- 适配器照实投递 CNB 报告的状态，不拦“已合并又变回未合并”；v0.17.1 起 Multica 收下但不采纳。
+
+### 测试边界
+
+- 适配器一侧的测试都在本地跑，CNB 和 Multica 都是模拟服务，不连任何真实实例。
+- GitLab 解析这部分和 Multica v0.18.0 的真实代码对过：`internal/testdata/multica-v0.18.0/normalized.json` 是那段代码读适配器 payload 的结果，重跑方法见同目录的 README。
+- 入库规则、关联和唤醒是按 Multica v0.18.0 源码转写的测试替身（`internal/server/multica_v0180_test.go`），真实的 poller 和两个客户端对着它跑。没有对着真实运行的 Multica 和数据库验证，GitHub PR、合并后 issue 状态的实际流转也不在其中。
+- `multica chat wakeup create --until-pr owner/repo#N` 的参数说明写的是 GitHub，没有验证它对 CNB 的 PR 是否有效。
 
 ## HTTP 接口
 
@@ -162,10 +219,14 @@ curl -s -X POST -H "Authorization: Bearer $ADAPTER_ADMIN_TOKEN" 'localhost:8080/
 | 日志里 CNB 401/403 | `ADAPTER_CNB_TOKEN` 错误、过期或权限不足 |
 | 投递 401 | `ADAPTER_MULTICA_WEBHOOK_SECRET` 与 Multica 不一致 |
 | 投递 404 | webhook URL 里的连接 id 不对（连接被重建过？） |
-| 投递成功但 Multica 没变化 | PR 的 `updated_at` 没比 Multica 里记录的新，Multica 会静默丢弃 |
+| 日志有 `delivered merge request`，Multica 上没变化 | Multica 丢弃了这条事件，但仍回 202：它的 `updated_at` 比 Multica 里记录的旧（CNB 上的 `updated_at` 回退了），或者 v0.17.1 起它想把已合并的 PR 改回未合并。后者是 Multica 的规则，不是故障 |
+| 日志有 `delivered pipeline`，checks bar 没变化 | 多数不是故障：CI 从 pending 变 running，Multica 都算“进行中”；或者 PR 刚推了新提交而这一轮 MR 事件没发出去（日志的 `errors` 里有），Multica 里的 PR 还指着旧 head，下一轮重发后恢复 |
 | 启动报 `cannot load state` | `~/.multica-cnb-adapter/state.json` 损坏；移走它即可，下一轮按第一次轮询处理 |
 | 报 `repository list: ... HTTP 401` | `ADAPTER_MULTICA_TOKEN` 过期或被吊销，重新创建一个 |
-| PR 没出现在 issue 上 | 仓库不在 Multica 的仓库列表里，或者标题、分支名、描述里没有 issue 编号 |
+| PR 没出现在 issue 上 | 仓库不在 Multica 的仓库列表里，或者标题、分支名里没有 issue 编号，描述里也没有关闭关键字 |
+| `--until-pr merged` 不触发 | issue 没有关联的 PR（规则的 `last_error` 含 `No pull request is linked to this issue`），或者合并事件还没投递：看适配器日志和 `/healthz` 里 `last_poll` 的 `errors` |
+| `--until-pr checks` 一直等 | ① issue 没有关联的 PR；② CI 还在跑；③ CI 跑了超过 `ADAPTER_CHECKS_WATCH_TIMEOUT`，适配器已停止跟踪，调大它；④ 注册时 CI 已经出结果，这个条件等的是新的结果，再推一次提交或等重跑出不同结果 |
+| `--until-pr conflicts` 一直等 | 预期行为：Multica 只对 GitHub PR 检测冲突，CNB 的 PR 上用不了 |
 
 ## 开发
 
@@ -176,6 +237,8 @@ make snapshot       # 用 GoReleaser 构建全部产物（压缩包、镜像）�
 ```
 
 `internal/testdata` 里是脱敏后的 CNB 接口响应和对应的 GitLab payload 期望输出，`internal/gitlab` 的测试逐项比对，协议翻译的任何改动都会体现在这里。
+
+`internal/testdata/multica-v0.18.0` 是和 Multica 对照用的：`normalized.json` 记录 Multica v0.18.0 自己的 GitLab 解析器把这些 payload 读成什么，生成它的测试要放进 Multica 的源码树里跑，方法见同目录的 README。协议翻译改了，就重新生成一遍并跑 `go test ./internal/server`。
 
 发布：推送 `v*` tag，GitHub Actions 用 GoReleaser 构建并发布 Release（各平台压缩包和 `checksums.txt`）和 `ghcr.io` 多架构镜像。带 `-` 的版本（如 `v0.2.0-rc.1`）标为预发布，不更新镜像的 `latest` 标签，也不算 `releases/latest`。
 

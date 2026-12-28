@@ -44,8 +44,11 @@ func signatureOf(p cnb.Pull) Signature {
 // are replaced, never mutated in place, so a dry run can work on a shallow
 // copy of the map.
 type Entry struct {
-	// Sig is the signature of the last Merge Request Hook Multica accepted
-	// (or of the observation of one closed before its repository was watched).
+	// Sig is the signature of the last Merge Request Hook Multica took in
+	// (answered 2xx), or of the observation of one closed before its
+	// repository was watched. Whether Multica then stored it is its own
+	// decision, which it does not report: a hook older than the PR row it
+	// has is dropped with the same 202.
 	Sig *Signature `json:"sig,omitempty"`
 	// Checks and ChecksSHA are the last overall check state delivered, and
 	// the head it was delivered for. Multica keeps one status per commit, so

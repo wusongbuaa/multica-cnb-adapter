@@ -112,6 +112,8 @@ type sent struct {
 type fakeSender struct {
 	sent []sent
 	err  error
+	// fail answers, per event, the error that delivery fails with.
+	fail func(event string) error
 	// during runs inside Send, as Multica's callbacks do while it handles
 	// a delivery.
 	during func(event string)
@@ -121,8 +123,12 @@ func (s *fakeSender) Send(_ context.Context, event string, payload any) error {
 	if s.during != nil {
 		s.during(event)
 	}
-	if s.err != nil {
-		return s.err
+	err := s.err
+	if s.fail != nil {
+		err = s.fail(event)
+	}
+	if err != nil {
+		return err
 	}
 	s.sent = append(s.sent, sent{event, payload})
 	return nil
@@ -393,6 +399,168 @@ func TestARejectedDeliveryIsRetriedNextCycle(t *testing.T) {
 	h.sender.err = nil
 	if st := h.cycle(); st.MREvents != 1 {
 		t.Fatalf("not retried: %+v", st)
+	}
+}
+
+// A merge on CNB does not always move updated_at. The adapter delivers the
+// new state all the same, with CNB's own timestamp, and then falls silent.
+func TestAStateChangeIsDeliveredThoughUpdatedAtStandsStill(t *testing.T) {
+	merged, closed, open := mergedPull(t), mergedPull(t), openPull(t)
+	closed.State, closed.IsMerged, closed.MergeableState = "closed", false, "mergeable"
+	for _, tc := range []struct {
+		name, state, action string
+		from, to            cnb.Pull
+	}{
+		{"open to merged", "merged", "merge", open, merged},
+		{"open to closed", "closed", "close", open, closed},
+		// The adapter reports what CNB reports. Whether Multica keeps a
+		// merged PR merged is Multica's decision (internal/server).
+		{"merged to closed", "closed", "close", merged, closed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, 0)
+			h.cnb.setPulls(repo, tc.from)
+			h.cycle()
+			if tc.to.UpdatedAt != tc.from.UpdatedAt {
+				t.Fatal("the fixture should keep updated_at still")
+			}
+			h.cnb.setPulls(repo, tc.to)
+			st := h.cycle()
+			if got := strings.Join(h.sender.events(), ","); got != gitlab.MergeRequestHook || st.MREvents != 1 || len(st.Errors) != 0 {
+				t.Fatalf("events = %s, stats %+v", got, st)
+			}
+			a := h.sender.sent[0].payload.(gitlab.MergeRequestEvent).ObjectAttributes
+			if a.State != tc.state || a.Action != tc.action || a.UpdatedAt != tc.to.UpdatedAt || a.LastCommit.ID != tc.to.Head.SHA {
+				t.Fatalf("delivered %+v", a)
+			}
+			for _, restart := range []bool{false, true} {
+				if restart {
+					if err := h.p.Init(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if h.cycle(); len(h.sender.sent) != 0 {
+					t.Fatalf("a repeated poll delivered: %v", h.sender.events())
+				}
+			}
+		})
+	}
+}
+
+// The two hooks of one change are delivered one after the other and retried
+// each on its own: a Merge Request Hook Multica took in is not sent again
+// because the Pipeline Hook after it failed.
+func TestAFailedPipelineDeliveryIsRetriedOnItsOwn(t *testing.T) {
+	h := newHarness(t, 0)
+	pr := openPull(t)
+	h.cnb.setPulls(repo, pr)
+	h.cycle()
+
+	// CI is re-run and fails; the PR is renamed in the same cycle.
+	pr.Title = "DEMO-532: renamed"
+	h.cnb.setPulls(repo, pr)
+	h.cnb.checks = cnb.CommitStatuses{State: "failed"}
+	h.sender.fail = func(event string) error {
+		if event == gitlab.PipelineHook {
+			return &multica.RejectedError{Status: 502}
+		}
+		return nil
+	}
+	st := h.cycle()
+	if got := strings.Join(h.sender.events(), ","); got != gitlab.MergeRequestHook || st.MREvents != 1 || st.PipelineEvents != 0 ||
+		len(st.Errors) != 1 || !strings.Contains(st.Errors[0], "HTTP 502") {
+		t.Fatalf("events = %s, stats %+v", got, st)
+	}
+	if e := h.entry(); e.Sig.Title != "DEMO-532: renamed" || e.Checks != "success" {
+		t.Fatalf("the merge request hook was taken in, the pipeline hook was not: %+v", e)
+	}
+
+	h.sender.fail = func(event string) error { return errors.New("connection reset") }
+	st = h.cycle()
+	if got := strings.Join(h.sender.events(), ","); got != "" || st.PipelineEvents != 0 || len(st.Errors) != 1 {
+		t.Fatalf("a failed line must fail the pipeline hook again: %s %+v", got, st)
+	}
+
+	h.sender.fail = nil
+	st = h.cycle()
+	if got := strings.Join(h.sender.events(), ","); got != gitlab.PipelineHook || st.PipelineEvents != 1 || len(st.Errors) != 0 {
+		t.Fatalf("events = %s, stats %+v", got, st)
+	}
+	if e := h.entry(); e.Checks != "failed" {
+		t.Fatalf("entry: %+v", e)
+	}
+	if h.cycle(); len(h.sender.sent) != 0 {
+		t.Fatalf("delivered more than once: %v", h.sender.events())
+	}
+}
+
+// The other way round: a Merge Request Hook that fails does not hold back the
+// Pipeline Hook of the same change. Multica then has the new head's CI result
+// before it has the new head, and catches up when the merge request hook is
+// retried next cycle.
+func TestAFailedMergeRequestHookDoesNotHoldBackThePipeline(t *testing.T) {
+	h := newHarness(t, 0)
+	pr := openPull(t)
+	h.cnb.setPulls(repo, pr)
+	h.cycle()
+
+	pr.Head.SHA = strings.Repeat("a", 40)
+	pr.UpdatedAt = "2030-01-01T00:00:00Z"
+	h.cnb.setPulls(repo, pr)
+	h.sender.fail = func(event string) error {
+		if event == gitlab.MergeRequestHook {
+			return &multica.RejectedError{Status: 502}
+		}
+		return nil
+	}
+	st := h.cycle()
+	if got := strings.Join(h.sender.events(), ","); got != gitlab.PipelineHook || st.PipelineEvents != 1 || len(st.Errors) != 1 {
+		t.Fatalf("events = %s, stats %+v", got, st)
+	}
+	if ev := h.sender.sent[0].payload.(gitlab.PipelineEvent); ev.ObjectAttributes.SHA != pr.Head.SHA {
+		t.Fatalf("pipeline filed under %s", ev.ObjectAttributes.SHA)
+	}
+	if e := h.entry(); e.Sig.HeadSHA == pr.Head.SHA || e.ChecksSHA != pr.Head.SHA {
+		t.Fatalf("the merge request hook was not taken in, the pipeline hook was: %+v", e)
+	}
+
+	h.sender.fail = nil
+	st = h.cycle()
+	if got := strings.Join(h.sender.events(), ","); got != gitlab.MergeRequestHook || st.MREvents != 1 || st.PipelineEvents != 0 || len(st.Errors) != 0 {
+		t.Fatalf("events = %s, stats %+v", got, st)
+	}
+}
+
+// A state the adapter could not deliver never arrives late. State advances
+// only on a 2xx, so the next cycle reads CNB again and sends what is true
+// then: never an older snapshot after a newer one.
+func TestAStateThatCouldNotBeDeliveredIsNeverDeliveredLate(t *testing.T) {
+	h := newHarness(t, 0)
+	h.cnb.setPulls(repo, openPull(t))
+	h.cycle()
+
+	merged := mergedPull(t) // updated_at 16:46
+	h.cnb.setPulls(repo, merged)
+	h.sender.err = &multica.RejectedError{Status: 502}
+	if st := h.cycle(); st.MREvents != 0 || len(h.sender.sent) != 0 || len(st.Errors) != 1 {
+		t.Fatalf("stats: %+v", st)
+	}
+
+	// A comment lands before the retry: still merged, now at 17:00.
+	commented := merged
+	commented.UpdatedAt = "2026-10-17T17:00:00Z"
+	h.cnb.setPulls(repo, commented)
+	h.sender.err = nil
+	st := h.cycle()
+	if got := strings.Join(h.sender.events(), ","); got != gitlab.MergeRequestHook || st.MREvents != 1 {
+		t.Fatalf("events = %s, stats %+v", got, st)
+	}
+	a := h.sender.sent[0].payload.(gitlab.MergeRequestEvent).ObjectAttributes
+	if a.State != "merged" || a.UpdatedAt != commented.UpdatedAt {
+		t.Fatalf("the retry must carry what CNB says now, delivered %+v", a)
+	}
+	if h.cycle(); len(h.sender.sent) != 0 {
+		t.Fatalf("the 16:46 snapshot was delivered after the 17:00 one: %v", h.sender.events())
 	}
 }
 

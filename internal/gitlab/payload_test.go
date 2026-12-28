@@ -77,7 +77,8 @@ func TestPayloadsMatchTheGoldenFiles(t *testing.T) {
 	}
 }
 
-// Rule 1: the freshness gate gets CNB's timestamp, never a generated one.
+// Rule 1: Multica orders merge request events by updated_at, so they get
+// CNB's timestamp, never a generated one.
 func TestUpdatedAtIsCNBsTimestamp(t *testing.T) {
 	p := cnb.Pull{UpdatedAt: "2026-01-02T03:04:05Z"}
 	if got := MergeRequest(p, "").ObjectAttributes.UpdatedAt; got != p.UpdatedAt {
@@ -89,6 +90,38 @@ func TestUpdatedAtIsCNBsTimestamp(t *testing.T) {
 	}
 	if got := MergeRequest(cnb.Pull{}, "").ObjectAttributes.UpdatedAt; got != "" {
 		t.Fatalf("no timestamp must stay empty, got %q", got)
+	}
+}
+
+// Rule 1, for the pipeline: finished_at follows the pull request the same
+// way. Multica's guard on commit statuses compares it, so a generated one
+// could let a late hook overwrite a newer result.
+func TestPipelineIsStampedLikeThePullRequest(t *testing.T) {
+	p := cnb.Pull{UpdatedAt: "2026-01-02T03:04:05Z"}
+	if got := Pipeline(p, cnb.CommitStatuses{State: "success"}).ObjectAttributes.FinishedAt; got != p.UpdatedAt {
+		t.Fatalf("finished_at = %q", got)
+	}
+	p = cnb.Pull{LastActedAt: "2026-01-02T00:00:00Z"}
+	if got := Pipeline(p, cnb.CommitStatuses{State: "success"}).ObjectAttributes.FinishedAt; got != p.LastActedAt {
+		t.Fatalf("falls back to last_acted_at, got %q", got)
+	}
+	if ev := Pipeline(cnb.Pull{}, cnb.CommitStatuses{State: "success"}).ObjectAttributes; ev.FinishedAt != "" || ev.CreatedAt != "" {
+		t.Fatalf("no timestamp must stay empty, got %q / %q", ev.CreatedAt, ev.FinishedAt)
+	}
+}
+
+// Rule 6: Multica files the CI status under object_attributes.sha and reads
+// the PR's head from last_commit.id; its checks bar and --until-pr checks
+// join the two, so both hooks must name the same commit.
+func TestBothHooksNameThePullRequestHead(t *testing.T) {
+	_, _, _, statuses := fixtures(t)
+	page := load[[]cnb.Pull](t, "cnb/list-pulls.json")
+	for i, p := range append(page, load[cnb.Pull](t, "cnb/get-pull-550.json"), cnb.Pull{}) {
+		mr, pipeline := MergeRequest(p, ""), Pipeline(p, statuses)
+		if mr.ObjectAttributes.LastCommit.ID != p.Head.SHA || pipeline.ObjectAttributes.SHA != p.Head.SHA || pipeline.Commit.ID != p.Head.SHA {
+			t.Errorf("pull %d: last_commit.id, sha, commit.id = %q %q %q, head %q",
+				i, mr.ObjectAttributes.LastCommit.ID, pipeline.ObjectAttributes.SHA, pipeline.Commit.ID, p.Head.SHA)
+		}
 	}
 }
 

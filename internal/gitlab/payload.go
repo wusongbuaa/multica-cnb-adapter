@@ -4,14 +4,18 @@
 // Everything here is pure: no I/O, no clock. The rules below were established
 // by observing what Multica stores for real events; each has a test.
 //
-//  1. object_attributes.updated_at is Multica's freshness gate: an event that
-//     is not newer than the stored PR is dropped. It is always CNB's own
-//     timestamp, never generated here.
+//  1. object_attributes.updated_at is how Multica orders a hook against the
+//     PR row it stores: a newer one replaces it, and so does one with the
+//     same timestamp (since v0.17.1 unless it would un-merge the PR); an
+//     older one is dropped, still with a 202. It is always CNB's own
+//     timestamp, never generated here, so the hooks of one PR keep CNB's
+//     order.
 //  2. A Merge Request Hook overwrites the whole PR row, and the issue links
 //     are recomputed from title, branch and description. Every field is sent
 //     on every event; a missing description would drop the links it carries.
-//  3. Multica reads only object_attributes.status of a Pipeline Hook and keeps
-//     one status per commit, so only CNB's overall check state travels.
+//  3. Of a Pipeline Hook Multica reads only object_attributes: its sha,
+//     status, url and times. It keeps one status per commit, so only CNB's
+//     overall check state travels.
 //  4. Multica routes on the X-Gitlab-Event header (see package multica);
 //     object_kind is still always set.
 //  5. Multica's GitLab parser ignores merged_at, closed_at and line counts.
